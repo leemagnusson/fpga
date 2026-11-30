@@ -51,7 +51,7 @@ set_property CONFIG.C_BUF_TYPE IBUFDSGTE $refclk_buf
 
 set pcie [create_bd_cell -type ip -vlnv [ipv axi_pcie] axi_pcie_0]
 set_property -dict [list \
-    CONFIG.NO_OF_LANES {X4} \
+    CONFIG.NO_OF_LANES X$::pcie_lanes \
     CONFIG.MAX_LINK_SPEED $::pcie_link_speed \
     CONFIG.PCIE_BLK_LOCN {X0Y0} \
     CONFIG.REF_CLK_FREQ {100_MHz} \
@@ -65,7 +65,8 @@ set_property -dict [list \
     CONFIG.S_AXI_DATA_WIDTH $::axi_data_width \
     CONFIG.S_AXI_SUPPORTS_NARROW_BURST {false} \
     CONFIG.AXIBAR_NUM {1} \
-    CONFIG.BAR0_ENABLED {true} CONFIG.BAR0_TYPE {Memory} CONFIG.BAR0_SCALE {Kilobytes} CONFIG.BAR0_SIZE {32} \
+    CONFIG.BAR0_ENABLED {true} CONFIG.BAR0_TYPE {Memory} CONFIG.BAR0_SCALE {Kilobytes} \
+    CONFIG.BAR0_SIZE [expr {$::board eq "artix_m2" ? 64 : 32}] \
     CONFIG.PCIEBAR2AXIBAR_0 {0x00000000} \
     CONFIG.BAR1_ENABLED {true} CONFIG.BAR1_TYPE {Memory} CONFIG.BAR1_SCALE {Kilobytes} \
     CONFIG.BAR1_SIZE [expr {$::num_can == 1 ? 16 : $::num_can == 2 ? 32 : 64}] \
@@ -115,11 +116,22 @@ connect_bd_net [get_bd_pins $clk/locked] [get_bd_pins $rst_can/dcm_locked]
 # ---- AXI fabric ---------------------------------------------------------------
 set smc [create_bd_cell -type ip -vlnv [ipv smartconnect] axi_smc]
 set num_mi [expr {[info exists ::env(BD_SMOKE_TEST)] ? 1 : 1 + $::num_can}]
-set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI $num_mi CONFIG.NUM_CLKS {2}] $smc
+# artix_m2: one more port, to the bridge's own control registers (below)
+set ctl_mi [expr {$::board eq "artix_m2" ? $num_mi : -1}]
+if {$ctl_mi >= 0} { incr num_mi }
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI $num_mi CONFIG.NUM_CLKS [expr {$ctl_mi >= 0 ? 3 : 2}]] $smc
 connect_bd_intf_net [get_bd_intf_pins $pcie/M_AXI] [get_bd_intf_pins $smc/S00_AXI]
 connect_bd_net [get_bd_pins $pcie/axi_aclk_out] [get_bd_pins $smc/aclk]
 connect_bd_net [get_bd_pins $clk/clk_out1]     [get_bd_pins $smc/aclk1]
 connect_bd_net [get_bd_pins $rst_pcie/peripheral_aresetn] [get_bd_pins $smc/aresetn]
+if {$ctl_mi >= 0} {
+    # The bridge's AXI4-Lite control interface, reachable from the host at BAR0
+    # 0x8000. What it is here for is the PHY Status/Control register (0x144, PG055):
+    # link width, rate and LTSSM state, and a directed change of the link width at
+    # run time (sw/flash.py link).
+    connect_bd_net [get_bd_pins $pcie/axi_ctl_aclk_out] [get_bd_pins $smc/aclk2]
+    connect_bd_intf_net [get_bd_intf_pins $smc/M0${ctl_mi}_AXI] [get_bd_intf_pins $pcie/S_AXI_CTL]
+}
 
 # ---- BAR0: board registers ----------------------------------------------------
 set misc [create_bd_cell -type module -reference misc_regs misc_regs_0]
@@ -198,6 +210,9 @@ connect_bd_net [get_bd_pins $irq/msi_vector_num] [get_bd_pins $pcie/MSI_Vector_N
 # the driver expects the cores 0x4000 apart)
 set m_axi [get_bd_addr_spaces $pcie/M_AXI]
 create_bd_addr_seg -range 32K -offset 0x00000000 $m_axi [get_bd_addr_segs $misc/s_axi/reg0] SEG_misc_regs
+if {$ctl_mi >= 0} {
+    create_bd_addr_seg -range 32K -offset 0x00008000 $m_axi [get_bd_addr_segs $pcie/S_AXI_CTL/CTL0] SEG_pcie_ctl
+}
 set i 0
 foreach can $cans {
     create_bd_addr_seg -range 16K -offset [format 0x%08X [expr {0x00010000 + $i * 0x4000}]] $m_axi \

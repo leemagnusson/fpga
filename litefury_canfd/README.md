@@ -14,7 +14,8 @@ host <-- PCIe x4 Gen1 --> AXI PCIe bridge --> BAR0: board registers (ID, irq ena
   `third_party/CTU-CAN-FD`.
 - Core clock 80 MHz, so 1 Mbit/s and 8 Mbit/s are exact integer divisions.
 - Interrupts via MSI (legacy INTx fallback).
-- PCIe x4 at Gen1 (2.5 GT/s) by default; `PCIE_GEN=2` builds Gen2. The
+- PCIe x4 at Gen1 (2.5 GT/s) by default on the LiteFury (one lane on the
+  artix_m2 card, `PCIE_LANES`); `PCIE_GEN=2` builds Gen2. The
   bridge's AXI clock is 125 MHz either way. Timing on the -2L speed grade is
   tight in the bridge's unused AXI-to-PCIe slave path: Gen1 closes with
   0.07 ns of slack at the default 128-bit AXI width (0.3 ns with
@@ -72,7 +73,9 @@ Environment: `CTU_CAN_FD_SRC` (core location if not the submodule),
 
 `BOARD=artix_m2 CI=1 ./go.sh` builds the same design for the card in
 `../artix_m2_canfd` (XC7A50T-2CSG325I, 100 MHz single-ended oscillator).
-It has four CAN cores, one per transceiver, which show up as `can0` to
+It uses one PCIe lane of the card's four unless `PCIE_LANES=4` is set (less
+power, see "Power and the number of PCIe lanes"). It has four CAN cores, one
+per transceiver, which show up as `can0` to
 `can3` (`sw/can-up.sh can2` and so on). `CAN_CORES=1..4` builds fewer; a
 transceiver without a core is held recessive and in standby. The pin constraints (`constraints/artix_m2_early.xdc`,
 `constraints/artix_m2.xdc`) are generated from the routed board by
@@ -142,13 +145,50 @@ VCCAUX supplies, from the on-chip monitor (XADC) through BAR0 0x4078/0x407C.
 In the Thunderbolt enclosure the first board idles at about 80 C (limit 100 C
 for the industrial grade); CAN traffic does not change that.
 
+### Power and the number of PCIe lanes
+
+Vivado's estimate for the four-lane design at an 80 C die is 1.22 W in the
+FPGA, of which the four GTP transceivers are 0.57 W and the rest of the PCIe
+bridge 0.27 W; the CAN cores are 0.06 W. With the regulators (the two
+transceiver rails come from LDOs) the card takes about 1.9 W from 3.3 V, half
+of it for the transceiver supplies. None of this has been measured as a
+current.
+
+The artix_m2 build therefore uses one lane by default (a CAN card needs a
+small fraction of one): the other three transceivers are left out.
+`PCIE_LANES=4` builds the four-lane design. Measured with the on-chip monitor, same
+board, same session, each state left to settle for about ten minutes:
+
+| | Die temperature |
+|---|---|
+| four-lane build, link at x4 | 70.5 C |
+| the same, narrowed to x1 at run time (`sw/flash.py link --width 1`) | 70.3 C |
+| one-lane build | 55.5 C |
+
+(A week earlier, in warmer surroundings: 79.4 C and 64.8 C.) So leaving the
+transceivers out is worth about 15 C, and narrowing the link at run time is
+worth nothing: the idle lanes' transceivers stay powered. That run-time
+change uses the bridge's PHY Status/Control register (PG055, offset 0x144),
+which the artix_m2 design maps at BAR0 0x8000 together with the rest of the
+bridge's control registers. In the Thunderbolt enclosure it only worked
+declared as a reliability change, and the link could not be widened again
+without reloading the FPGA.
+
 First installation, and recovery if the bootloader itself is ever lost, is
 over JTAG (next section):
 
 ```sh
-t32/jtag.sh flash golden.bin     # bootloader to address 0, about two minutes
-sw/flash.py update top.bin       # then the application over PCIe
+t32/jtag.sh flash golden.bin     # bootloader to address 0, about two minutes; the LEDs then run 1-2-3-4
+sudo systemctl start ctucanfd-relink.service   # Thunderbolt enclosure: get the card on the bus (below)
+sw/flash.py update top.bin       # then the application over PCIe, 23 s; the LEDs change to the status view
+sw/flash.py info
 ```
+
+The middle step is needed because the FPGA configured after its slot was
+scanned, and a replug is no sure substitute while only the bootloader is in
+the flash: that boot goes through the fallback, takes about 1.5 s and can
+miss the scan at plug-in. With the application written the card is up well
+within it. Done this way on the second board (2026-11-24).
 
 ### JTAG with a Lauterbach debugger
 

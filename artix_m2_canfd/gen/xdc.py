@@ -43,13 +43,15 @@ def generate():
         txp, txn = by_name[f"MGTPTXP{ch}_216"], by_name[f"MGTPTXN{ch}_216"]
         assert {net[f"PCIE_TX{lane}_P"], net[f"PCIE_TX{lane}_N"]} == {txp, txn}, lane
         swapped = net[f"PCIE_TX{lane}_N"] == txp
-        early.append(f"set_property LOC GTPE2_CHANNEL_X0Y{ch} [get_cells -hierarchical -regexp "
+        # -quiet: a build with fewer lanes (PCIE_LANES) has neither the cells nor the ports of the others
+        q = "-quiet " if lane else ""
+        early.append(f"set_property {q}LOC GTPE2_CHANNEL_X0Y{ch} [get_cells {q}-hierarchical -regexp "
                      f"{{.*pipe_lane\\[{lane}\\]\\.gt_wrapper_i/gtp_channel\\.gtpe2_channel_i}}]")
-        pins += [f"set_property PACKAGE_PIN {rxp:3s} [get_ports {{pcie_mgt_rxp[{lane}]}}]",
-                 f"set_property PACKAGE_PIN {net[f'PCIE_RX{lane}_N']:3s} [get_ports {{pcie_mgt_rxn[{lane}]}}]",
-                 f"set_property PACKAGE_PIN {txp:3s} [get_ports {{pcie_mgt_txp[{lane}]}}]"
+        pins += [f"set_property {q}PACKAGE_PIN {rxp:3s} [get_ports {q}{{pcie_mgt_rxp[{lane}]}}]",
+                 f"set_property {q}PACKAGE_PIN {net[f'PCIE_RX{lane}_N']:3s} [get_ports {q}{{pcie_mgt_rxn[{lane}]}}]",
+                 f"set_property {q}PACKAGE_PIN {txp:3s} [get_ports {q}{{pcie_mgt_txp[{lane}]}}]"
                  + ("   ;# board: PERn (swapped)" if swapped else ""),
-                 f"set_property PACKAGE_PIN {txn:3s} [get_ports {{pcie_mgt_txn[{lane}]}}]"]
+                 f"set_property {q}PACKAGE_PIN {txn:3s} [get_ports {q}{{pcie_mgt_txn[{lane}]}}]"]
     assert name[net["PCIE_REFCLK_P"]] == "MGTREFCLK0P_216"
     early += [""] + pins + ["", "# 100 MHz PCIe reference clock from the M.2 connector (MGTREFCLK0, not inverted)",
               f"set_property PACKAGE_PIN {net['PCIE_REFCLK_P']} [get_ports pcie_refclk_clk_p]",

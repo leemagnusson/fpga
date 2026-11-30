@@ -17,6 +17,7 @@ card that fell back to the bootloader can still be updated.
     sw/flash.py write top.bin        write and verify only
     sw/flash.py verify top.bin
     sw/flash.py reboot               reconfigure the FPGA from flash (as at power-up)
+    sw/flash.py link [--width 1]     PCIe link state; change the number of lanes at run time
     sw/flash.py erase                erase the application (the bootloader then runs)
     sw/flash.py read out.bin --len 0x180000 [--slot golden]
 
@@ -36,6 +37,7 @@ import time
 
 FL_ID, FL_CTL, FL_TX, FL_RX, IMAGE_ID, REBOOT = 0x4060, 0x4064, 0x4068, 0x406C, 0x4070, 0x4074
 MON_TEMP, MON_VCC = 0x4078, 0x407C
+PHY_CTL = 0x8000 + 0x144        # PHY Status/Control of the AXI PCIe bridge (PG055), bridge registers at BAR0 0x8000
 SIGNATURE = 0x464C5348          # "FLSH"
 GOLD = 0x474F4C44               # "GOLD": USR_ACCESS of the bootloader image
 CS, GO, AUTO_RX, AUTO_TX = 0x01, 0x10, 0x20, 0x40
@@ -83,7 +85,8 @@ class Card:
         # ctypes reads and writes a c_uint32 as exactly one 32-bit bus access, which matters here
         # (a read of FLASH_RX can start a transfer); slicing the mmap may access it twice.
         self.reg = {off: ctypes.c_uint32.from_buffer(self.mm, off)
-                    for off in (0, FL_ID, FL_CTL, FL_TX, FL_RX, IMAGE_ID, REBOOT, MON_TEMP, MON_VCC)}
+                    for off in (0, FL_ID, FL_CTL, FL_TX, FL_RX, IMAGE_ID, REBOOT, MON_TEMP, MON_VCC, PHY_CTL)
+                    if off < len(self.mm)}
         if self.rd(0) == 0xFFFFFFFF:
             die("the card answers all ones: its memory space is not enabled (is the driver bound? "
                 f"as root: echo 1 > {path}/enable)")
@@ -307,6 +310,7 @@ def cmd_info(card, args):
         vcc = card.rd(MON_VCC)
         print(f"FPGA         {(temp >> 4) * 503.975 / 4096 - 273.15:.1f} C, "
               f"VCCINT {(vcc >> 4 & 0xFFF) * 3 / 4096:.3f} V, VCCAUX {(vcc >> 20) * 3 / 4096:.3f} V")
+    print(f"link         {link_text(card)}")
     j = card.jedec()
     print(f"flash        JEDEC {j.hex()}, {(1 << j[2]) // (1 << 20) if 16 < j[2] < 32 else '?'} MB, status {card.status():#04x}")
     for slot, (base, size) in SLOTS.items():
@@ -319,6 +323,49 @@ def cmd_info(card, args):
             if info["jump"] is not None:
                 what += f", jumps to {info['jump']:#x}"
         print(f"{slot:6s} {base:#08x}  {what}")
+
+
+def sysfs(card, name):
+    try:
+        return open(os.path.join(card.path, name)).read().strip()
+    except OSError:
+        return "?"
+
+
+def link_text(card):
+    text = f"x{sysfs(card, 'current_link_width')} of x{sysfs(card, 'max_link_width')}, {sysfs(card, 'current_link_speed')}"
+    if PHY_CTL in card.reg:
+        phy = card.rd(PHY_CTL)
+        text += f" (card: x{1 << (phy >> 1 & 3)}, {'5.0' if phy & 1 else '2.5'} GT/s, LTSSM {phy >> 3 & 63:#04x}" \
+                f"{'' if phy >> 3 & 63 == 0x16 else ', not L0'})"
+    return text
+
+
+def cmd_link(card, args):
+    """Show the PCIe link, or change its width at run time (the card directs the change;
+    PG054 "directed link change"). Measured on the first boards: narrowing a four-lane build to
+    x1 this way works but saves no power (the idle lanes' transceivers stay on; the die
+    temperature did not move), and the link could not be widened again without reloading the
+    FPGA. For less power build with PCIE_LANES=1 instead."""
+    print(f"link         {link_text(card)}")
+    if args.width is None:
+        return
+    if PHY_CTL not in card.reg:
+        die("this bitstream does not expose the bridge's PHY control register (BAR0 0x8144)")
+    code = {1: 0, 2: 1, 4: 2}[args.width]
+    # byte 2 of the register: width 17:16, speed 18 (kept), autonomous 19, change 21:20 = 01 (width)
+    speed = card.rd(PHY_CTL) & 1
+    card.wr(PHY_CTL, code << 16 | speed << 18 | (1 if args.autonomous else 0) << 19 | 1 << 20)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        time.sleep(0.05)
+        phy = card.rd(PHY_CTL)
+        if phy >> 1 & 3 == code and phy >> 3 & 63 == 0x16 and not phy >> 20 & 3:
+            break
+    print(f"now          {link_text(card)}")
+    if card.rd(PHY_CTL) >> 1 & 3 != code:
+        die("the link did not change width (going up needs a link partner that supports upconfiguring; "
+            "reload the FPGA, sw/flash.py reboot, to get the full width back)")
 
 
 def cmd_write(card, args):
@@ -428,6 +475,12 @@ def main():
     p = sub.add_parser("erase", help="remove the application image, so that the bootloader runs")
     p.add_argument("--slot", choices=SLOTS, default="app")
     p.set_defaults(fn=cmd_erase)
+    p = sub.add_parser("link", help="show the PCIe link, or change its width at run time")
+    p.add_argument("--width", type=int, choices=(1, 2, 4), help="number of lanes to change to")
+    p.add_argument("--autonomous", action="store_true",
+                   help="declare the change as autonomous instead of made for reliability; that needs "
+                        "upconfigure support at both ends (the Thunderbolt enclosure tried had none)")
+    p.set_defaults(fn=cmd_link)
     p = sub.add_parser("reboot", help="reconfigure the FPGA from flash")
     p.add_argument("--addr", type=lambda s: int(s, 0), default=0,
                    help="flash address to boot from (default 0: bootloader, then application, as at power-up)")

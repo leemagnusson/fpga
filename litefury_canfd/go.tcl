@@ -10,6 +10,9 @@
 #   VIVADO_JOBS     parallel jobs for synthesis/implementation (default 4)
 #   AXI_DATA_WIDTH  PCIe bridge AXI width, 64 or 128 (default 128)
 #   PCIE_GEN        1 (default) or 2
+#   PCIE_LANES      1, 2 or 4: lanes in the link (default 4 on the LiteFury, 1 on
+#                   artix_m2). The transceivers of the others are left out, which
+#                   saves power: about 15 C on the artix_m2 card, see README
 #   CAN_CORES       number of CAN cores, 1 to 4 (artix_m2 only; default 4, one per
 #                   transceiver; transceivers without a core are held idle)
 #   BOARD           litefury (default) or artix_m2: the ../artix_m2_canfd card,
@@ -53,6 +56,8 @@ set jobs    [env_or VIVADO_JOBS 4]
 set ::axi_data_width [env_or AXI_DATA_WIDTH 128]
 # PCIe generation, 1 (default, closes timing) or 2 (see README on why not).
 set ::pcie_link_speed [expr {[env_or PCIE_GEN 1] == 2 ? "5.0_GT/s" : "2.5_GT/s"}]
+set ::pcie_lanes [env_or PCIE_LANES [expr {$::board eq "artix_m2" ? 1 : 4}]]
+if {$::pcie_lanes ni {1 2 4}} { error "PCIE_LANES must be 1, 2 or 4" }
 
 if {![file exists $can_src/slf_rtl.yml] && ![info exists ::env(BD_SMOKE_TEST)]} {
     error "CTU CAN FD core not found at $can_src. Fetch the submodule:\n  git submodule update --init\nor set CTU_CAN_FD_SRC."
