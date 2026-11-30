@@ -28,6 +28,7 @@ entity t1s_monitor is
         carrier      : out std_logic;             -- level: transitions on the line
         in_packet    : out std_logic;
         plca_synced  : out std_logic;
+        to_mark      : out std_logic;             -- level: parity of the node ID whose transmit opportunity it is
         tx_id        : out unsigned(7 downto 0);
         frame_octets : out unsigned(15 downto 0)
     );
@@ -39,6 +40,7 @@ architecture rtl of t1s_monitor is
     signal ssd_i : std_logic;
     signal txid  : unsigned(7 downto 0);
     signal cur_id : unsigned(7 downto 0);
+    signal synced : std_logic;
 begin
     u_dme : entity work.dme_rx
         port map (
@@ -62,10 +64,22 @@ begin
         port map (
             clk => clk, silent => silent, start => start,
             in_beacon => in_beacon, beacon_end => beacon_end,
-            tx_id => txid, cur_id => cur_id, plca_synced => plca_synced);
+            tx_id => txid, cur_id => cur_id, plca_synced => synced);
 
     ev_ssd  <= ssd_i;
     ev_node <= ssd_i when txid = sel_id else '0';
     carrier <= not silent;
+    plca_synced <= synced;
+
+    -- Transmit-opportunity marker for a scope: low during the TOs of even node IDs, high during odd ones, so
+    -- it changes at every TO boundary and, because the ID restarts at 0 after each beacon, looks the same in
+    -- every PLCA cycle. It is held high while a beacon is on the wire, which makes the start of TO 0 a falling
+    -- edge whatever the node count. Low without PLCA.
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            to_mark <= (cur_id(0) or in_beacon) and synced;
+        end if;
+    end process;
     tx_id   <= txid;
 end architecture rtl;

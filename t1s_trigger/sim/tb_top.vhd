@@ -268,11 +268,17 @@ begin
         silence(1 us);
         check("beacon", n_beacon, 1);
         check("plca_synced", b2i(plca_synced), 1);
+        check("to marker in TO 0", b2i(trig2), 0);
 
         -- 2. node 0 and node 1 cede their TOs (32 BT each), node 2 sends
-        silence(5.7 us);          -- 6.7 us since beacon end
+        silence(3 us);            -- 4.0 us since beacon end: TO 1
+        check("to marker in TO 1", b2i(trig2), 1);
+        silence(2.7 us);          -- 6.7 us since beacon end: TO 2
+        check("to marker in TO 2", b2i(trig2), 0);
         packet(P60);
+        check("to marker during node 2's packet", b2i(trig2), 0);
         silence(1 us);
+        check("to marker in TO 3", b2i(trig2), 1);
         check("ssd after good frame", n_ssd, 1);
         check("sfd", n_sfd, 1);
         check("esd_ok", n_esd_ok, 1);
@@ -290,6 +296,7 @@ begin
         check("ssd", n_ssd, 2);
         check("tx_id of node 3", id_at_ssd, 3);
         check("node match", n_node, 1);
+        check("to marker in TO 4", b2i(trig2), 0);
 
         -- 4. node 4: bad FCS -> trigger 0 fires once, 100 ns wide
         packet(P60, END_OK, true);
@@ -349,9 +356,12 @@ begin
         sw <= (0 => '1', 10 => '1', 15 downto 12 => "0011", others => '0');
         silence(1 us);
         beacon(5);
+        check("to marker high during a beacon", b2i(trig2), 1);
         silence(600 ns);
+        check("to marker falls at the end of the beacon", b2i(trig2), 0);
         packet(P60);
         silence(1.5 us);
+        check("to marker in TO 1 after node 0's packet", b2i(trig2), 1);
         check("beacon #2", n_beacon, 2);
         check("tx_id of node 0", id_at_ssd, 0);
         check("trig0 pulses (beacon)", n_trig0, 2);
