@@ -10,6 +10,9 @@
 #   VIVADO_JOBS     parallel jobs for synthesis/implementation (default 4)
 #   AXI_DATA_WIDTH  PCIe bridge AXI width, 64 or 128 (default 128)
 #   PCIE_GEN        1 (default) or 2
+#   PCIE_LANES      1, 2 or 4: lanes in the link (default 4 on the LiteFury, 1 on
+#                   artix_m2). The transceivers of the others are left out, which
+#                   saves power: about 15 C on the artix_m2 card, see README
 #   CAN_CORES       number of CAN cores, 1 to 4 (artix_m2 only; default 4, one per
 #                   transceiver; transceivers without a core are held idle)
 #   BOARD           litefury (default) or artix_m2: the ../artix_m2_canfd card,
@@ -21,6 +24,8 @@
 #
 # Outputs, named like the other projects in this repo so CI treats them alike:
 #   top.bit, top.bin, reports/
+# and for artix_m2 golden.bit, golden.bin: the bootloader image for flash
+# address 0 (top.bin is then the application image for 0x400000)
 
 set design_name top
 set here [file dirname [file normalize [info script]]]
@@ -51,6 +56,8 @@ set jobs    [env_or VIVADO_JOBS 4]
 set ::axi_data_width [env_or AXI_DATA_WIDTH 128]
 # PCIe generation, 1 (default, closes timing) or 2 (see README on why not).
 set ::pcie_link_speed [expr {[env_or PCIE_GEN 1] == 2 ? "5.0_GT/s" : "2.5_GT/s"}]
+set ::pcie_lanes [env_or PCIE_LANES [expr {$::board eq "artix_m2" ? 1 : 4}]]
+if {$::pcie_lanes ni {1 2 4}} { error "PCIE_LANES must be 1, 2 or 4" }
 
 if {![file exists $can_src/slf_rtl.yml] && ![info exists ::env(BD_SMOKE_TEST)]} {
     error "CTU CAN FD core not found at $can_src. Fetch the submodule:\n  git submodule update --init\nor set CTU_CAN_FD_SRC."
@@ -59,7 +66,7 @@ if {![file exists $can_src/slf_rtl.yml] && ![info exists ::env(BD_SMOKE_TEST)]} 
 file delete -force ./build
 create_project -force canfd ./build -part $device
 set_property target_language VHDL [current_project]
-add_files [list $here/rtl/misc_regs.vhd $here/rtl/irq_bridge.v]
+add_files [list $here/rtl/flash_ctl.vhd $here/rtl/misc_regs.vhd $here/rtl/irq_bridge.v]
 if {[file exists $can_src/slf_rtl.yml]} {
     # Core RTL, in the order of the core's own file list, into its library.
     set fh [open $can_src/slf_rtl.yml r]
@@ -150,6 +157,18 @@ close $fh
 file copy -force ./build/canfd.runs/impl_1/canfd_wrapper.bit ./${design_name}.bit
 file copy -force ./build/canfd.runs/impl_1/canfd_wrapper.bin ./${design_name}.bin
 puts "Bitstream: [file normalize ./${design_name}.bit]"
+
+if {$::board eq "artix_m2"} {
+    # The same routed design again as the bootloader ("golden") image for flash
+    # address 0: its header sends the FPGA on to the application image at
+    # APP_ADDR, and the FPGA comes back to this one if that fails to load
+    # (MultiBoot with fallback, see README). USR_ACCESS, readable at BAR0
+    # 0x4070, tells the host which of the two is running.
+    set_property BITSTREAM.CONFIG.NEXT_CONFIG_ADDR 0x00400000 [current_design]
+    set_property BITSTREAM.CONFIG.USR_ACCESS 0x474F4C44 [current_design]
+    write_bitstream -force -bin_file ./golden.bit
+    puts "Bootloader bitstream: [file normalize ./golden.bit]"
+}
 
 # Skip board programming when running under CI (no hardware attached)
 if {![info exists ::env(CI)]} {
