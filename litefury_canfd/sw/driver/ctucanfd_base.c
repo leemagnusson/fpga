@@ -33,6 +33,8 @@
 #include <linux/types.h>
 #include <linux/can/error.h>
 #include <linux/pm_runtime.h>
+#include <linux/seqlock.h>
+#include <linux/workqueue.h>
 
 #include "ctucanfd.h"
 #include "ctucanfd_kregs.h"
@@ -63,8 +65,15 @@
 #define CTUCANFD_TSCAP_ID		0x1000
 #define CTUCANFD_TSCAP_RATE		0x1004
 #define CTUCANFD_TSCAP_NBUF		0x1008
+#define CTUCANFD_TSCAP_FEAT		0x100C
+#define CTUCANFD_TSCAP_FEAT_TXDONE	BIT(0)
 #define CTUCANFD_TSCAP_TXTB_LO(i)	(0x1010 + 8 * (i))
 #define CTUCANFD_TSCAP_TXTB_HI(i)	(0x1014 + 8 * (i))
+/* One word for each TXT buffer: the low bits of its timestamp latch and a
+ * count of the frames transmitted from it, which change together.
+ */
+#define CTUCANFD_TSCAP_TXDONE(i)	(0x1040 + 4 * (i))
+#define CTUCANFD_TSCAP_TXDONE_TS_BITS	28
 #define CTUCANFD_TSCAP_MAGIC		0x54534C46	/* "TSLF" */
 
 #define CTUCAN_STATE_TO_TEXT_ENTRY(st) \
@@ -92,6 +101,20 @@ enum ctucan_txtb_command {
  * e.g. 16 and rebuild to find out why a node acknowledges nothing.
  */
 #define CTUCAN_BERR_LOG 0
+
+/* A frame that nobody acknowledges is sent again and again for as long as the
+ * interface is up (a node that is error passive goes on trying, that is CAN).
+ * On a port without a node the four buffers and the queue behind them fill up
+ * with such frames, further writes fail with ENOBUFS, and whatever is still
+ * waiting goes out when a node does turn up, however old it is by then. With
+ * this set, a frame that is not through this long after it was queued is
+ * aborted and dropped: counted in tx_aborted_errors, and reported to sockets
+ * that ask for error frames as CAN_ERR_TX_TIMEOUT. 0: never.
+ */
+static unsigned int tx_timeout_ms = 10;
+module_param(tx_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(tx_timeout_ms,
+		 "Abort a frame that has not been transmitted this long after it was queued, ms (0: never)");
 
 static const struct can_bittiming_const ctu_can_fd_bit_timing_max = {
 	.name = "ctu_can_fd",
@@ -160,17 +183,204 @@ static u32 ctucan_read32(struct ctucan_priv *priv, enum ctu_can_fd_can_registers
 	return priv->read_reg(priv, reg);
 }
 
+/* Hardware timestamps as host time
+ *
+ * The card stamps the start of every frame with a free-running counter. What
+ * a socket gets as the hardware time of a frame is this host's time
+ * (CLOCK_REALTIME) for that count: the counter is read four times a second,
+ * each reading between two readings of the host's clock, and a line is kept
+ * through those. A reading is a round trip to the card (5 us through
+ * Thunderbolt) and is taken to have happened in its middle, so the host time
+ * given is off by a fixed part of that at most, and by much less from one
+ * frame to the next.
+ */
+#define CTUCAN_TS_PERIOD_MS	250
+#define CTUCAN_TS_STEP_NS	1000000		/* off by more: the host's clock has been set */
+#define CTUCAN_TS_MAX_PPB	500000
+#define CTUCAN_TS_MAX_COUNTS	(1ULL << 48)	/* keeps the arithmetic in 64 bits whatever is read */
+
+static u64 ctucan_counts_to_ns(struct ctucan_priv *priv, u64 counts)
+{
+	if (counts > CTUCAN_TS_MAX_COUNTS)
+		counts = CTUCAN_TS_MAX_COUNTS;
+	return mul_u64_u32_div(counts, NSEC_PER_SEC, priv->hwts_rate);
+}
+
+/* ns from counter value @ref to counter value @count, either way round */
+static s64 ctucan_counts_between(struct ctucan_priv *priv, u64 count, u64 ref)
+{
+	if (count >= ref)
+		return ctucan_counts_to_ns(priv, count - ref);
+	return -(s64)ctucan_counts_to_ns(priv, ref - count);
+}
+
+/* what a clock that gains @ppb gains in @ns */
+static s64 ctucan_ts_gain(s64 ns, s32 ppb)
+{
+	return div_s64(div_s64(ns, 1000) * ppb, 1000000);
+}
+
 /**
- * ctucan_hwts_to_ktime() - Convert a raw hardware timestamp to nanoseconds
+ * ctucan_hwts_to_ktime() - The host's time for a hardware timestamp
  * @priv:	Pointer to private data
  * @ts:		64-bit free-running counter value captured by the core
  *
- * Return: raw hardware time (SOF_TIMESTAMPING_RAW_HARDWARE), not aligned to
- *	   any system clock.
+ * Return: CLOCK_REALTIME for that count; before the counter has been read
+ *	   against the clock (never while the interface is up), the count in ns.
  */
 static ktime_t ctucan_hwts_to_ktime(struct ctucan_priv *priv, u64 ts)
 {
-	return ns_to_ktime(mul_u64_u64_div_u64(ts, NSEC_PER_SEC, priv->hwts_rate));
+	unsigned int seq;
+	u64 count;
+	s64 real, d;
+	s32 ppb;
+	bool valid;
+
+	do {
+		seq = read_seqbegin(&priv->ts_lock);
+		valid = priv->ts_valid;
+		count = priv->ts_count;
+		real = priv->ts_real;
+		ppb = priv->ts_ppb;
+	} while (read_seqretry(&priv->ts_lock, seq));
+
+	if (!valid)
+		return ns_to_ktime(ctucan_counts_to_ns(priv, ts));
+	d = ctucan_counts_between(priv, ts, count);
+	return ns_to_ktime(real + d + ctucan_ts_gain(d, ppb));
+}
+
+/**
+ * ctucan_ts_unwrap() - The whole count for the low bits of a recent one
+ * @priv:	Pointer to private data
+ * @low:	The low @bits bits of a count taken in the last seconds
+ * @bits:	How many
+ * @ts:		The count
+ *
+ * Return: false if the counter has not been read against the clock yet
+ */
+static bool ctucan_ts_unwrap(struct ctucan_priv *priv, u32 low, unsigned int bits, u64 *ts)
+{
+	const u64 span = 1ULL << bits;
+	unsigned int seq;
+	u64 count, now;
+	s64 mono, since;
+	bool valid;
+
+	do {
+		seq = read_seqbegin(&priv->ts_lock);
+		valid = priv->ts_valid;
+		count = priv->ts_count;
+		mono = priv->ts_mono;
+	} while (read_seqretry(&priv->ts_lock, seq));
+
+	if (!valid)
+		return false;
+	since = clamp_t(s64, (s64)ktime_get_ns() - mono, 0, 1LL << 40);
+	now = count + mul_u64_u32_div(since, priv->hwts_rate, NSEC_PER_SEC);
+	*ts = (now & ~(span - 1)) | low;
+	/* it is of the past; the margin is for how well "now" is known */
+	if (*ts > now + (span >> 4))
+		*ts -= span;
+	return true;
+}
+
+/**
+ * ctucan_ts_sample() - Read the counter against the host's clock
+ * @priv:	Pointer to private data
+ *
+ * Called from one place at a time: the open, then the work.
+ */
+static void ctucan_ts_sample(struct ctucan_priv *priv)
+{
+	const bool first = !priv->ts_valid;
+	unsigned long flags;
+	s64 real = 0, mono = 0, rtt = S64_MAX;
+	u32 low = 0, high = 0;
+	u64 count;
+	int i;
+
+	if (first)
+		high = ctucan_read32(priv, CTUCANFD_TIMESTAMP_HIGH);
+	for (i = 0; i < 4; i++) {
+		ktime_t t0, t1;
+		s64 m, r;
+		u32 l;
+
+		local_irq_save(flags);
+		t0 = ktime_get_real();
+		l = ctucan_read32(priv, CTUCANFD_TIMESTAMP_LOW);
+		t1 = ktime_get_real();
+		m = ktime_get_ns();
+		local_irq_restore(flags);
+		r = ktime_to_ns(ktime_sub(t1, t0));
+		if (r > 0 && r < rtt) {
+			rtt = r;
+			low = l;
+			real = ktime_to_ns(t0) + r / 2;
+			mono = m - r / 2;
+		}
+	}
+	if (rtt > NSEC_PER_MSEC)
+		return;
+	/* the low word went around between the two readings of the high one */
+	if (first && ctucan_read32(priv, CTUCANFD_TIMESTAMP_HIGH) != high)
+		return;
+
+	/* A reading that took longer than they mostly do says less about when
+	 * it was. The shortest seen is let go of slowly, for a way to the
+	 * card that has become longer.
+	 */
+	if (!priv->ts_rtt_min || rtt < priv->ts_rtt_min)
+		priv->ts_rtt_min = rtt;
+	else
+		priv->ts_rtt_min += (priv->ts_rtt_min >> 6) + 1;
+	if (!first && rtt > priv->ts_rtt_min + (priv->ts_rtt_min >> 2) + 500)
+		return;
+
+	if (first)
+		count = (u64)high << 32 | low;
+	else
+		count = priv->ts_count + (u32)(low - (u32)priv->ts_count);
+
+	write_seqlock_irqsave(&priv->ts_lock, flags);
+	if (first) {
+		priv->ts_real = real;
+		priv->ts_valid = true;
+	} else {
+		const s64 d = ctucan_counts_between(priv, count, priv->ts_count);
+		const s64 pred = priv->ts_real + d + ctucan_ts_gain(d, priv->ts_ppb);
+		const s64 err = real - pred;
+		s64 ppb = priv->ts_ppb;
+
+		if (err > CTUCAN_TS_STEP_NS || err < -CTUCAN_TS_STEP_NS) {
+			priv->ts_real = real;
+		} else if (d < 50 * NSEC_PER_MSEC) {
+			priv->ts_real = pred + err / 4;
+		} else {
+			if (!priv->ts_rate_ok) {
+				/* the first rate: all of what the two readings say */
+				ppb += div64_s64(err * NSEC_PER_SEC, d);
+				priv->ts_real = real;
+				priv->ts_rate_ok = true;
+			} else {
+				ppb += div64_s64(err * (NSEC_PER_SEC / 32), d);
+				priv->ts_real = pred + err / 4;
+			}
+			priv->ts_ppb = clamp_t(s64, ppb, -CTUCAN_TS_MAX_PPB, CTUCAN_TS_MAX_PPB);
+		}
+	}
+	priv->ts_count = count;
+	priv->ts_mono = mono;
+	write_sequnlock_irqrestore(&priv->ts_lock, flags);
+}
+
+static void ctucan_ts_work(struct work_struct *work)
+{
+	struct ctucan_priv *priv = container_of(to_delayed_work(work), struct ctucan_priv, ts_work);
+
+	ctucan_ts_sample(priv);
+	schedule_delayed_work(&priv->ts_work, msecs_to_jiffies(CTUCAN_TS_PERIOD_MS));
 }
 
 static void ctucan_write_txt_buf(struct ctucan_priv *priv, enum ctu_can_fd_can_registers buf_base,
@@ -413,12 +623,20 @@ static int ctucan_chip_start(struct net_device *ndev)
 	u32 int_ena, int_msk;
 	u32 mode_reg;
 	int err;
+	unsigned int i;
 	struct can_ctrlmode mode;
 
 	priv->txb_prio = 0x01234567;
 	priv->txb_head = 0;
 	priv->txb_tail = 0;
-	priv->tx_peeked = false;
+	priv->tx_ok = 0;
+	priv->tx_aborted = 0;
+	/* the counts of frames transmitted go on over a reset of the core */
+	if (priv->txdone_words) {
+		for (i = 0; i < priv->ntxbufs; i++)
+			priv->tx_seq[i] = ctucan_read32(priv, CTUCANFD_TSCAP_TXDONE(i)) >>
+					  CTUCANFD_TSCAP_TXDONE_TS_BITS;
+	}
 	ctucan_write32(priv, CTUCANFD_TX_PRIORITY, priv->txb_prio);
 
 	/* Configure bit-rates and ssp */
@@ -449,6 +667,7 @@ static int ctucan_chip_start(struct net_device *ndev)
 	int_ena = REG_INT_STAT_RBNEI |
 		  REG_INT_STAT_TXBHCI |
 		  REG_INT_STAT_EWLI |
+		  REG_INT_STAT_DOI |
 		  REG_INT_STAT_FCSI;
 
 	/* Bus error reporting -> Allow Error/Arb.lost interrupts */
@@ -464,6 +683,7 @@ static int ctucan_chip_start(struct net_device *ndev)
 		int_ena |= REG_INT_STAT_BEI;
 
 	int_msk = ~int_ena; /* Mask all disabled interrupts */
+	priv->int_ena = int_ena;
 
 	/* It's after reset, so there is no need to clear anything */
 	ctucan_write32(priv, CTUCANFD_INT_MASK_SET, int_msk);
@@ -514,52 +734,20 @@ static int ctucan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 }
 
 /**
- * ctucan_get_tx_status() - Gets status of TXT buffer
- * @priv:	Pointer to private data
- * @buf:	Buffer index (0-based)
- *
- * Return: Status of TXT buffer
- */
-static enum ctucan_txtb_status ctucan_get_tx_status(struct ctucan_priv *priv, u8 buf)
-{
-	u32 tx_status = ctucan_read32(priv, CTUCANFD_TX_STATUS);
-	enum ctucan_txtb_status status = (tx_status >> (buf * 4)) & 0x7;
-
-	return status;
-}
-
-/**
- * ctucan_is_txt_buf_writable() - Checks if frame can be inserted to TXT Buffer
- * @priv:	Pointer to private data
- * @buf:	Buffer index (0-based)
- *
- * Return: True - Frame can be inserted to TXT Buffer, False - If attempted, frame will not be
- *	   inserted to TXT Buffer
- */
-static bool ctucan_is_txt_buf_writable(struct ctucan_priv *priv, u8 buf)
-{
-	enum ctucan_txtb_status buf_status;
-
-	buf_status = ctucan_get_tx_status(priv, buf);
-	if (buf_status == TXT_RDY || buf_status == TXT_TRAN || buf_status == TXT_ABTP)
-		return false;
-
-	return true;
-}
-
-/**
  * ctucan_insert_frame() - Inserts frame to TXT buffer
  * @priv:	Pointer to private data
  * @cf:		Pointer to CAN frame to be inserted
  * @buf:	TXT Buffer index to which frame is inserted (0-based)
  * @isfdf:	True - CAN FD Frame, False - CAN 2.0 Frame
  *
+ * The buffer has to be one that takes a frame (ctucan_start_xmit() keeps count
+ * of those): its state is not read here, a read being a round trip to the card.
+ *
  * Return:
  * * True - Frame inserted successfully
  * * False - Frame was not inserted due to one of:
- *	1. TXT Buffer is not writable (it is in wrong state)
- *	2. Invalid TXT buffer index
- *	3. Invalid frame length
+ *	1. Invalid TXT buffer index
+ *	2. Invalid frame length
  */
 static bool ctucan_insert_frame(struct ctucan_priv *priv, const struct canfd_frame *cf, u8 buf,
 				bool isfdf)
@@ -570,9 +758,6 @@ static bool ctucan_insert_frame(struct ctucan_priv *priv, const struct canfd_fra
 	unsigned int i;
 
 	if (buf >= priv->ntxbufs)
-		return false;
-
-	if (!ctucan_is_txt_buf_writable(priv, buf))
 		return false;
 
 	if (cf->len > CANFD_MAX_DLEN)
@@ -638,6 +823,12 @@ static void ctucan_give_txtb_cmd(struct ctucan_priv *priv, enum ctucan_txtb_comm
  * Invoked from upper layers to initiate transmission. Uses the next available free TXT Buffer and
  * populates its fields to start the transmission.
  *
+ * The buffers are used in turn and counted: the one at txb_head is free while
+ * fewer than all of them are between txb_tail and txb_head, since the poll
+ * moves txb_tail on with the command that empties the buffer. Mainline asks
+ * the core instead, three reads of which two come before the frame is on its
+ * way; over PCIe through Thunderbolt that is 10 us.
+ *
  * Return: %NETDEV_TX_OK on success, %NETDEV_TX_BUSY when no free TXT buffer is available,
  *         negative return values reserved for error cases
  */
@@ -652,18 +843,21 @@ static netdev_tx_t ctucan_start_xmit(struct sk_buff *skb, struct net_device *nde
 	if (can_dev_dropped_skb(ndev, skb))
 		return NETDEV_TX_OK;
 
-	if (unlikely(!CTU_CAN_FD_TXTNF(priv))) {
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	if (unlikely(priv->txb_head - priv->txb_tail >= priv->ntxbufs)) {
 		netif_stop_queue(ndev);
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
 		netdev_err(ndev, "BUG!, no TXB free when queue awake!\n");
 		return NETDEV_TX_BUSY;
 	}
-
 	txtb_id = priv->txb_head % priv->ntxbufs;
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+
 	ctucan_netdev_dbg(ndev, "%s: using TXB#%u\n", __func__, txtb_id);
 	ok = ctucan_insert_frame(priv, cf, txtb_id, can_is_canfd_skb(skb));
 
 	if (!ok) {
-		netdev_err(ndev, "BUG! TXNF set but cannot insert frame into TXTB! HW Bug?");
+		netdev_err(ndev, "BUG! cannot insert frame into TXTB!");
 		kfree_skb(skb);
 		ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
@@ -674,9 +868,12 @@ static netdev_tx_t ctucan_start_xmit(struct sk_buff *skb, struct net_device *nde
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	ctucan_give_txtb_cmd(priv, TXT_CMD_SET_READY, txtb_id);
 	priv->txb_head++;
+	priv->tx_stamp[txtb_id] = jiffies;
+	if (tx_timeout_ms && !timer_pending(&priv->tx_timer))
+		mod_timer(&priv->tx_timer, jiffies + msecs_to_jiffies(tx_timeout_ms) + 1);
 
 	/* Check if all TX buffers are full */
-	if (!CTU_CAN_FD_TXTNF(priv))
+	if (priv->txb_head - priv->txb_tail >= priv->ntxbufs)
 		netif_stop_queue(ndev);
 
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
@@ -748,10 +945,10 @@ static void ctucan_read_rx_frame(struct ctucan_priv *priv, struct canfd_frame *c
 	}
 }
 
-static int ctucan_tx_done(struct net_device *ndev, ktime_t before, int max);
+static int ctucan_tx_complete(struct net_device *ndev);
 
 /**
- * ctucan_rx() -  Called from CAN ISR to complete the received frame processing
+ * ctucan_rx() -  Called from the poll to complete the received frame processing
  * @ndev:	Pointer to net_device structure
  *
  * This function is invoked from the CAN isr(poll) to process the Rx frames. It does minimal
@@ -793,12 +990,10 @@ static int ctucan_rx(struct net_device *ndev, int *echoes)
 
 	ctucan_read_rx_frame(priv, cf, ffw, &ts);
 	if (priv->hwts) {
-		ktime_t t = ctucan_hwts_to_ktime(priv, ts);
-
-		skb_hwtstamps(skb)->hwtstamp = t;
+		skb_hwtstamps(skb)->hwtstamp = ctucan_hwts_to_ktime(priv, ts);
 		/* Our own frames that started before this one go up first */
-		if ((int)(priv->txb_head - priv->txb_tail) > 0)
-			*echoes = ctucan_tx_done(ndev, t, 0);
+		while (priv->tx_ok && priv->tx_ok_ts[0] < ts)
+			*echoes += ctucan_tx_complete(ndev);
 		/* the queue's poll does the statistics */
 		if (can_rx_offload_queue_tail(&priv->offload, skb))
 			stats->rx_dropped++;
@@ -895,6 +1090,7 @@ static void ctucan_berr_diag(struct net_device *ndev)
 			    bec.rxerr, bec.txerr);
 	}
 	if (!priv->berr_log_left) {
+		priv->int_ena &= ~REG_INT_STAT_BEI;	/* the poll enables these when it is through */
 		ctucan_write32(priv, CTUCANFD_INT_ENA_CLR, REG_INT_STAT_BEI);
 		ctucan_write32(priv, CTUCANFD_INT_MASK_SET, REG_INT_STAT_BEI);
 	}
@@ -1023,71 +1219,361 @@ static void ctucan_err_interrupt(struct net_device *ndev, u32 isr)
 }
 
 /**
- * ctucan_rx_poll() - Poll routine for rx packets (NAPI)
- * @napi:	NAPI structure pointer
- * @quota:	Max number of rx packets to be processed.
- *
- * This is the poll routine for rx part. It will process the packets maximux quota value.
- *
- * Return: Number of packets received
+ * ctucan_rotate_txb_prio() - Rotates priorities of TXT Buffers
+ * @ndev:	net_device pointer
  */
-/**
- * ctucan_tx_finished() - Count the finished TXT buffers, oldest first
- * @priv:	Pointer to private data
- *
- * One read of the status of all buffers.
- *
- * Return: Number of buffers that ctucan_tx_done() can complete
- */
-static int ctucan_tx_finished(struct ctucan_priv *priv)
+static void ctucan_rotate_txb_prio(struct net_device *ndev)
 {
-	unsigned long flags;
-	u32 tx_status;
-	int n = 0;
+	struct ctucan_priv *priv = netdev_priv(ndev);
+	u32 prio = priv->txb_prio;
 
-	spin_lock_irqsave(&priv->tx_lock, flags);
-	tx_status = ctucan_read32(priv, CTUCANFD_TX_STATUS);
-	while ((int)(priv->txb_head - priv->txb_tail) > n) {
-		u32 s = (tx_status >> (((priv->txb_tail + n) % priv->ntxbufs) * 4)) & 0x7;
-
-		if (s != TXT_TOK && s != TXT_ERR && s != TXT_ABT)
-			break;
-		n++;
-	}
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
-
-	return n;
+	prio = (prio << 4) | ((prio >> ((priv->ntxbufs - 1) * 4)) & 0xF);
+	ctucan_netdev_dbg(ndev, "%s: from 0x%08x to 0x%08x\n", __func__, priv->txb_prio, prio);
+	priv->txb_prio = prio;
+	ctucan_write32(priv, CTUCANFD_TX_PRIORITY, prio);
 }
 
+/* Everything that an interrupt asks for is done in the poll
+ *
+ * Mainline completes transmitted frames in the interrupt handler and receives
+ * in NAPI, and reads the core's status at every step. Here the handler only
+ * turns the core's interrupt sources off and schedules the poll, and the poll
+ * is laid out for few reads, because over PCIe through Thunderbolt a read is a
+ * round trip of 5 us and they were most of the time between a frame and its
+ * delivery (13 of them for a transmitted frame, 78 us):
+ *
+ *   1. TXBHCI is cleared, unseen
+ *   2. the buffers in use are asked whether their frame is through
+ *      (ctucan_tx_look(): one read each with the card's TXDONE words)
+ *   3. the interrupt status is read, once
+ *   4. if it says so, the frames received are read
+ *   5. what has been transmitted goes up
+ *   6. the sources are enabled again
+ *
+ * That is two reads for a transmitted frame and three and the frame's words
+ * for a received one. The order of 1 to 3 is what keeps it right:
+ *
+ * - a frame through after 1 raises TXBHCI again, so it is either seen in 2
+ *   or interrupts after 6;
+ * - a frame received before one of ours started was in the receive buffer
+ *   before ours was through, so it shows in 3 for every frame of ours that 2
+ *   found through. Such frames are read in 4 and go up first, by their start
+ *   of frame times (the stack gets both kinds through priv->offload in that
+ *   order; not through netif_rx(): the per-CPU backlog behind that is emptied
+ *   at the rate of one port's poll and overflowed with two ports under load);
+ * - RBNEI is a level, so a frame that comes in after 4 interrupts after 6.
+ */
+
+/* Interrupt status bits that are set for as long as something is the case,
+ * and so come back when cleared before it has been dealt with
+ */
+#define CTUCAN_INT_LEVELS (REG_INT_STAT_RBNEI | REG_INT_STAT_TXBHCI | REG_INT_STAT_DOI)
+
+/**
+ * ctucan_tx_look() - Find out which of the buffers in use are through
+ * @priv:	Pointer to private data
+ *
+ * Adds to priv->tx_ok, the count of buffers from txb_tail on that are known
+ * to be, and to their timestamps.
+ */
+static void ctucan_tx_look(struct ctucan_priv *priv)
+{
+	unsigned long flags;
+	unsigned int out, tail;
+	u32 tx_status = 0;
+	bool have_status = false;
+
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	out = priv->txb_head - priv->txb_tail;
+	tail = priv->txb_tail;
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	/* (a restart of the interface sets the counts anew under the poll) */
+	if (out > priv->ntxbufs)
+		out = 0;
+	if (priv->tx_ok > out)
+		priv->tx_ok = out;
+
+	while (priv->tx_ok < out) {
+		const u32 buf = (tail + priv->tx_ok) % priv->ntxbufs;
+		bool whole = priv->hwts;
+		u64 ts = 0;
+
+		if (priv->txdone_words) {
+			const u32 w = ctucan_read32(priv, CTUCANFD_TSCAP_TXDONE(buf));
+			const u8 seq = w >> CTUCANFD_TSCAP_TXDONE_TS_BITS;
+
+			if (seq == priv->tx_seq[buf])
+				break;
+			priv->tx_seq[buf] = seq;
+			whole = !ctucan_ts_unwrap(priv, w & GENMASK(CTUCANFD_TSCAP_TXDONE_TS_BITS - 1, 0),
+						  CTUCANFD_TSCAP_TXDONE_TS_BITS, &ts);
+		} else {
+			if (!have_status) {
+				tx_status = ctucan_read32(priv, CTUCANFD_TX_STATUS);
+				have_status = true;
+			}
+			if (((tx_status >> (buf * 4)) & 0xF) != TXT_TOK)
+				break;
+		}
+		if (whole) {
+			/* Start of frame of this transmission, latched when it
+			 * completed; stable until the buffer is used again.
+			 */
+			ts = ctucan_read32(priv, CTUCANFD_TSCAP_TXTB_LO(buf));
+			ts |= (u64)ctucan_read32(priv, CTUCANFD_TSCAP_TXTB_HI(buf)) << 32;
+		}
+		priv->tx_ok_ts[priv->tx_ok++] = ts;
+	}
+}
+
+/**
+ * ctucan_tx_release() - The buffer at txb_tail is free for the next frame
+ * @ndev:	net_device pointer
+ */
+static void ctucan_tx_release(struct net_device *ndev)
+{
+	struct ctucan_priv *priv = netdev_priv(ndev);
+	unsigned long flags;
+	u32 buf;
+
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	if (priv->txb_head == priv->txb_tail) {		/* none in use (after a restart) */
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
+		return;
+	}
+	buf = priv->txb_tail % priv->ntxbufs;
+	priv->txb_tail++;
+	priv->tx_aborted &= ~BIT(buf);
+	/* Adjust priorities *before* marking the buffer as empty. */
+	ctucan_rotate_txb_prio(ndev);
+	ctucan_give_txtb_cmd(priv, TXT_CMD_SET_EMPTY, buf);
+	/* one is free now (mainline asks the core) */
+	netif_wake_queue(ndev);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+}
+
+/**
+ * ctucan_tx_complete() - The first buffer that is through: its echo to the stack
+ * @ndev:	net_device pointer
+ *
+ * Return: the number of frames handed to priv->offload, 0 or 1
+ */
+static int ctucan_tx_complete(struct net_device *ndev)
+{
+	struct ctucan_priv *priv = netdev_priv(ndev);
+	struct net_device_stats *stats = &ndev->stats;
+	const u32 buf = priv->txb_tail % priv->ntxbufs;
+	int echoes = 0;
+
+	if (!priv->hwts) {
+		stats->tx_bytes += can_get_echo_skb(ndev, buf, NULL);
+	} else if (priv->can.echo_skb[buf]) {
+		const u32 qlen = skb_queue_len(&priv->offload.skb_irq_queue);
+		unsigned int len;
+
+		skb_hwtstamps(priv->can.echo_skb[buf])->hwtstamp =
+			ctucan_hwts_to_ktime(priv, priv->tx_ok_ts[0]);
+		len = can_rx_offload_get_echo_skb_queue_tail(&priv->offload, buf, NULL);
+		stats->tx_bytes += len;
+		if (skb_queue_len(&priv->offload.skb_irq_queue) != qlen) {
+			/* The queue's poll counts all it delivers as received. */
+			stats->rx_packets--;
+			stats->rx_bytes -= len;
+			echoes = 1;
+		}
+	}
+	stats->tx_packets++;
+
+	priv->tx_ok--;
+	memmove(&priv->tx_ok_ts[0], &priv->tx_ok_ts[1], priv->tx_ok * sizeof(priv->tx_ok_ts[0]));
+	ctucan_tx_release(ndev);
+
+	return echoes;
+}
+
+/**
+ * ctucan_tx_failed() - Has the core given up on the buffer at txb_tail?
+ * @ndev:	net_device pointer
+ *
+ * For a buffer in use that is not through when the poll comes by: one read of
+ * the buffers' status. The retransmit limit, bus off or an abort ends a
+ * transmission without a frame, and with the same interrupt.
+ *
+ * Return: CTUCAN_TX_BUSY if there is nothing to do about the buffer,
+ *	   CTUCAN_TX_DROPPED if the core had given up on it and it has been
+ *	   freed (the next one may be in the same state), CTUCAN_TX_THROUGH if
+ *	   its frame has gone out since ctucan_tx_look() asked: that is for
+ *	   the next look, nothing has been done about it here.
+ */
+enum { CTUCAN_TX_BUSY, CTUCAN_TX_DROPPED, CTUCAN_TX_THROUGH };
+
+static int ctucan_tx_failed(struct net_device *ndev)
+{
+	struct ctucan_priv *priv = netdev_priv(ndev);
+	unsigned long flags;
+	bool out;
+	u32 buf;
+
+	if (priv->tx_ok)
+		return CTUCAN_TX_BUSY;
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	out = priv->txb_head != priv->txb_tail;
+	buf = priv->txb_tail % priv->ntxbufs;
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	if (!out)
+		return CTUCAN_TX_BUSY;
+
+	switch ((ctucan_read32(priv, CTUCANFD_TX_STATUS) >> (buf * 4)) & 0xF) {
+	case TXT_TOK:
+		return CTUCAN_TX_THROUGH;
+	case TXT_ERR:
+		/* This indicated that retransmit limit has been reached. Obviously
+		 * we should not echo the frame, but also not indicate any kind of
+		 * error. If desired, it was already reported (possible multiple
+		 * times) on each arbitration lost.
+		 */
+		netdev_warn(ndev, "TXB in Error state\n");
+		break;
+	case TXT_ABT: {
+		/* Aborted by ctucan_tx_timer(): not sent in time */
+		struct can_frame *cf;
+		struct sk_buff *skb = alloc_can_err_skb(ndev, &cf);
+
+		ndev->stats.tx_aborted_errors++;
+		ndev->stats.tx_errors++;
+		if (skb) {
+			cf->can_id |= CAN_ERR_TX_TIMEOUT;
+			netif_rx(skb);
+		}
+		break;
+	}
+	default:
+		return CTUCAN_TX_BUSY;
+	}
+	can_free_echo_skb(ndev, buf, NULL);
+	ndev->stats.tx_dropped++;
+	ctucan_tx_release(ndev);
+
+	return CTUCAN_TX_DROPPED;
+}
+
+/**
+ * ctucan_tx_timer() - Abort the frames that have waited longer than tx_timeout_ms
+ * @t:	the timer
+ *
+ * Runs when the oldest frame in a buffer is due. A buffer that is being sent
+ * gives up when the attempt under way has failed, with an interrupt; one that
+ * is waiting gives up at once and without one, hence the poll from here. The
+ * poll drops them (ctucan_tx_failed()). A frame that gets through after all
+ * while its buffer is being told to abort is completed as usual.
+ */
+static void ctucan_tx_timer(struct timer_list *t)
+{
+	struct ctucan_priv *priv = timer_container_of(priv, t, tx_timer);
+	const unsigned long timeout = msecs_to_jiffies(READ_ONCE(tx_timeout_ms));
+	unsigned long flags;
+	unsigned int i, out;
+	bool aborted = false;
+
+	if (!timeout)
+		return;
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	out = priv->txb_head - priv->txb_tail;
+	if (out > priv->ntxbufs)
+		out = 0;
+	for (i = 0; i < out; i++) {
+		const u32 buf = (priv->txb_tail + i) % priv->ntxbufs;
+		const unsigned long due = priv->tx_stamp[buf] + timeout;
+
+		if (time_before(jiffies, due)) {
+			mod_timer(&priv->tx_timer, due + 1);
+			break;
+		}
+		if (!(priv->tx_aborted & BIT(buf))) {
+			ctucan_give_txtb_cmd(priv, TXT_CMD_SET_ABORT, buf);
+			priv->tx_aborted |= BIT(buf);
+			aborted = true;
+		}
+	}
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	if (aborted)
+		napi_schedule(&priv->napi);
+}
+
+/**
+ * ctucan_rx_poll() - The poll (NAPI): all that the core's interrupt asks for
+ * @napi:	NAPI structure pointer
+ * @quota:	Max number of frames to be handed up
+ *
+ * Return: Number of frames handed up, or @quota to be called again
+ */
 static int ctucan_rx_poll(struct napi_struct *napi, int quota)
 {
 	struct net_device *ndev = napi->dev;
 	struct ctucan_priv *priv = netdev_priv(ndev);
-	/* With hwts the echoes of transmitted frames are produced here too
-	 * (ctucan_tx_done). They count as work, and a frame is only read while
-	 * there is room for it and the echoes that may have to go before it:
-	 * the queue they all go into is emptied at this same rate.
+	/* The echoes of transmitted frames count as work, and a frame is only
+	 * read while there is room for it and the echoes that may have to go
+	 * before it: the queue they all go into is emptied at this same rate.
 	 */
-	int room = priv->hwts ? priv->ntxbufs : 0;
+	const int room = priv->ntxbufs;
 	int work_done = 0;
-	bool idle;
-	u32 status;
-	u32 framecnt;
-	int res = 1;
+	int rounds = 0;
+	u32 framecnt, burst;
+	bool again, idle;
+	int res;
+	u32 isr;
 
-	framecnt = FIELD_GET(REG_RX_STATUS_RXFRC, ctucan_read32(priv, CTUCANFD_RX_STATUS));
-receive:
-	while (framecnt && work_done + room < quota && res > 0) {
-		int echoes = 0;
+look:
+	framecnt = 0;
+	burst = 0;
+	res = 1;
+	again = false;
 
-		res = ctucan_rx(ndev, &echoes);
-		work_done += 1 + echoes;
+	ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_TXBHCI);
+	ctucan_tx_look(priv);
+	isr = ctucan_read32(priv, CTUCANFD_INT_STAT);
+	if (unlikely(isr == ~0U)) {
+		/* The card is gone (all reads are ones then, and would be taken
+		 * for frames without end): no more polls, its removal follows.
+		 */
+		napi_complete_done(napi, work_done);
+		return work_done;
+	}
+	/* the ones that are events; the other three follow a state of the core */
+	if (isr & ~CTUCAN_INT_LEVELS)
+		ctucan_write32(priv, CTUCANFD_INT_STAT, isr & ~CTUCAN_INT_LEVELS);
+
+	if (FIELD_GET(REG_INT_STAT_RBNEI, isr)) {
 		framecnt = FIELD_GET(REG_RX_STATUS_RXFRC, ctucan_read32(priv, CTUCANFD_RX_STATUS));
+		burst = framecnt;
+		while (framecnt && work_done + room < quota) {
+			int echoes = 0;
+
+			res = ctucan_rx(ndev, &echoes);
+			work_done += echoes;
+			if (res < 0) {		/* empty after all */
+				framecnt = 0;
+				res = 1;
+				break;
+			}
+			if (res == 0)		/* no memory for it now */
+				break;
+			work_done++;
+			/* One frame at a time, the usual case, is not followed by
+			 * a look for more: the next interrupts (RBNEI is a
+			 * level). After several the count is read again, which
+			 * keeps a busy bus in the poll.
+			 */
+			if (--framecnt == 0 && burst > 1) {
+				framecnt = FIELD_GET(REG_RX_STATUS_RXFRC,
+						     ctucan_read32(priv, CTUCANFD_RX_STATUS));
+				burst = framecnt;
+			}
+		}
 	}
 
-	/* Check for RX FIFO Overflow */
-	status = ctucan_read32(priv, CTUCANFD_STATUS);
-	if (FIELD_GET(REG_STATUS_DOR, status)) {
+	/* RX FIFO overflow (mainline reads the status for it in every poll) */
+	if (FIELD_GET(REG_INT_STAT_DOI, isr)) {
 		struct net_device_stats *stats = &ndev->stats;
 		struct can_frame *cf;
 		struct sk_buff *skb;
@@ -1104,37 +1590,54 @@ receive:
 			netif_rx(skb);
 		}
 
-		/* Clear Data Overrun */
+		/* Clear Data Overrun, and then the interrupt that follows it */
 		ctucan_write32(priv, CTUCANFD_COMMAND, REG_COMMAND_CDO);
+		ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_DOI);
 	}
 
-	idle = !framecnt && res != 0;
-	if (priv->hwts) {
-		/* Nothing more received: what has been transmitted can go up
-		 * now, in the next round if there is no room left in this one.
-		 * First note which buffers have finished, then look at the
-		 * receive buffer once more: a frame that was on the bus before
-		 * one of those is in it by then and has to go first (it may
-		 * have arrived since the count above was read; that was seen
-		 * a few times in 10000 frames with the bus saturated both ways).
+	/* Error interrupts */
+	if (FIELD_GET(REG_INT_STAT_EWLI, isr) ||
+	    FIELD_GET(REG_INT_STAT_FCSI, isr) ||
+	    FIELD_GET(REG_INT_STAT_ALI, isr))
+		ctucan_err_interrupt(ndev, isr);
+	/* Bus error: mainline enables this one with berr-reporting but never
+	 * clears it. Here it is on for the first errors after a start only,
+	 * for the log.
+	 */
+	if (FIELD_GET(REG_INT_STAT_BEI, isr))
+		ctucan_berr_diag(ndev);
+
+	/* Nothing more received that could have been on the bus before them:
+	 * what has been transmitted goes up.
+	 */
+	if (!framecnt && res > 0) {
+		unsigned int i;
+
+		while (priv->tx_ok && work_done < quota)
+			work_done += ctucan_tx_complete(ndev);
+		/* At most every buffer once, and no waiting here for one whose
+		 * frame went out after the look at it above: 7.1.0 asked that
+		 * one again and again without ever completing it, and the poll
+		 * never returned (soft lockup, the machine had to be reset).
 		 */
-		if (idle && (int)(priv->txb_head - priv->txb_tail) > 0) {
-			if (work_done + room <= quota) {
-				int n = ctucan_tx_finished(priv);
+		for (i = 0; i < priv->ntxbufs; i++) {
+			const int failed = ctucan_tx_failed(ndev);
 
-				if (n) {
-					framecnt = FIELD_GET(REG_RX_STATUS_RXFRC,
-							     ctucan_read32(priv, CTUCANFD_RX_STATUS));
-					if (framecnt)
-						goto receive;
-					work_done += ctucan_tx_done(ndev, 0, n);
-				}
-			} else {
-				idle = false;
-			}
+			if (failed != CTUCAN_TX_BUSY)
+				again = true;
+			if (failed != CTUCAN_TX_DROPPED)
+				break;
 		}
-		can_rx_offload_irq_finish(&priv->offload);
 	}
+
+	idle = !framecnt && res > 0 && !priv->tx_ok;
+	/* Something happened to a buffer after the look at them above */
+	if (idle && work_done < quota && (again || FIELD_GET(REG_INT_STAT_TXBHCI, isr)) &&
+	    ++rounds < 3)
+		goto look;
+
+	if (priv->hwts)
+		can_rx_offload_irq_finish(&priv->offload);
 
 	/* A poll that is not completed must report its whole quota to stay
 	 * scheduled, and one that used its whole quota must not be completed:
@@ -1147,292 +1650,55 @@ receive:
 		return quota;
 
 	if (napi_complete_done(napi, work_done)) {
-		/* Clear and enable RBNEI. It is level-triggered, so
-		 * there is no race condition.
+		/* RBNEI comes back at once if a frame has come in since. The
+		 * sources go off before they go on, so that whatever is pending
+		 * now makes an edge on the interrupt line even if a handler on
+		 * another CPU got in between (the card sends an MSI per edge).
 		 */
 		ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_RBNEI);
-		ctucan_write32(priv, CTUCANFD_INT_MASK_CLR, REG_INT_STAT_RBNEI);
+		ctucan_write32(priv, CTUCANFD_INT_ENA_CLR, priv->int_ena);
+		ctucan_write32(priv, CTUCANFD_INT_ENA_SET, priv->int_ena);
 	}
 
 	return work_done;
 }
 
 /**
- * ctucan_rotate_txb_prio() - Rotates priorities of TXT Buffers
+ * ctucan_irq_event() - This core's interrupt line is up
  * @ndev:	net_device pointer
+ *
+ * The whole interrupt handler where the bus glue knows which cores to call it
+ * for (priv->ext_irq), without a read: the sources off, so that the line goes
+ * down, and the poll, which reads the status and enables them again.
  */
-static void ctucan_rotate_txb_prio(struct net_device *ndev)
+void ctucan_irq_event(struct net_device *ndev)
 {
 	struct ctucan_priv *priv = netdev_priv(ndev);
-	u32 prio = priv->txb_prio;
 
-	prio = (prio << 4) | ((prio >> ((priv->ntxbufs - 1) * 4)) & 0xF);
-	ctucan_netdev_dbg(ndev, "%s: from 0x%08x to 0x%08x\n", __func__, priv->txb_prio, prio);
-	priv->txb_prio = prio;
-	ctucan_write32(priv, CTUCANFD_TX_PRIORITY, prio);
+	ctucan_write32(priv, CTUCANFD_INT_ENA_CLR, priv->int_ena);
+	napi_schedule(&priv->napi);
 }
-
-/**
- * ctucan_tx_done() - Complete finished TXT buffers
- * @ndev:	net_device pointer
- * @before:	with hwts and max == 0: only frames that started before this time
- * @max:	if not 0: this many buffers at most, whatever their time
- *
- * Mainline calls this from the interrupt handler and so hands the echo of a
- * transmitted frame to the stack as soon as the transmit interrupt is served,
- * while received frames go up from NAPI. When that interrupt is served late,
- * which over PCIe is the normal case for a request that is answered within
- * 100 us, the answer reaches the sockets before the request. With hardware
- * timestamps for both directions (hwts) the interrupt handler only schedules
- * NAPI, and the poll calls this before every received frame and when the
- * receive buffer is empty, so that echoes and received frames go up in the
- * order of their start-of-frame timestamps. Both go through priv->offload,
- * not through netif_rx(): the per-CPU backlog behind that is emptied at the
- * rate of one port's poll and overflowed with two ports under load.
- *
- * Return: with hwts, the number of echoes handed up
- */
-static int ctucan_tx_done(struct net_device *ndev, ktime_t before, int max)
-{
-	struct ctucan_priv *priv = netdev_priv(ndev);
-	struct net_device_stats *stats = &ndev->stats;
-	bool first = true;
-	bool some_buffers_processed;
-	unsigned long flags;
-	enum ctucan_txtb_status txtb_status;
-	u32 txtb_id;
-	int echoes = 0;
-	int done = 0;
-	bool all = max > 0;
-
-	/*  read tx_status
-	 *  if txb[n].finished (bit 2)
-	 *	if ok -> echo
-	 *	if error / aborted -> ?? (find how to handle oneshot mode)
-	 *	txb_tail++
-	 */
-	do {
-		spin_lock_irqsave(&priv->tx_lock, flags);
-
-		some_buffers_processed = false;
-		while ((int)(priv->txb_head - priv->txb_tail) > 0) {
-			if (priv->hwts && all && done >= max)
-				goto clear;
-			txtb_id = priv->txb_tail % priv->ntxbufs;
-			txtb_status = ctucan_get_tx_status(priv, txtb_id);
-
-			ctucan_netdev_dbg(ndev, "TXI: TXB#%u: status 0x%x\n", txtb_id, txtb_status);
-
-			switch (txtb_status) {
-			case TXT_TOK:
-				ctucan_netdev_dbg(ndev, "TXT_OK\n");
-				if (priv->hwts) {
-					if (!priv->tx_peeked) {
-						/* Start of frame of this transmission,
-						 * latched when it completed; stable
-						 * until the buffer is reused.
-						 */
-						u64 ts = ctucan_read32(priv, CTUCANFD_TSCAP_TXTB_LO(txtb_id));
-
-						ts |= (u64)ctucan_read32(priv, CTUCANFD_TSCAP_TXTB_HI(txtb_id)) << 32;
-						priv->tx_peek_ts = ctucan_hwts_to_ktime(priv, ts);
-						priv->tx_peeked = true;
-					}
-					/* not yet: a received frame started earlier */
-					if (!all && !ktime_before(priv->tx_peek_ts, before))
-						goto clear;
-					priv->tx_peeked = false;
-					if (priv->can.echo_skb[txtb_id]) {
-						u32 qlen = skb_queue_len(&priv->offload.skb_irq_queue);
-						unsigned int len;
-
-						skb_hwtstamps(priv->can.echo_skb[txtb_id])->hwtstamp =
-							priv->tx_peek_ts;
-						len = can_rx_offload_get_echo_skb_queue_tail(&priv->offload,
-											     txtb_id, NULL);
-						stats->tx_bytes += len;
-						if (skb_queue_len(&priv->offload.skb_irq_queue) != qlen) {
-							/* The queue's poll counts all it
-							 * delivers as received.
-							 */
-							stats->rx_packets--;
-							stats->rx_bytes -= len;
-							echoes++;
-						}
-					}
-				} else {
-					stats->tx_bytes += can_get_echo_skb(ndev, txtb_id, NULL);
-				}
-				stats->tx_packets++;
-				break;
-			case TXT_ERR:
-				/* This indicated that retransmit limit has been reached. Obviously
-				 * we should not echo the frame, but also not indicate any kind of
-				 * error. If desired, it was already reported (possible multiple
-				 * times) on each arbitration lost.
-				 */
-				netdev_warn(ndev, "TXB in Error state\n");
-				can_free_echo_skb(ndev, txtb_id, NULL);
-				stats->tx_dropped++;
-				break;
-			case TXT_ABT:
-				/* Same as for TXT_ERR, only with different cause. We *could*
-				 * re-queue the frame, but multiqueue/abort is not supported yet
-				 * anyway.
-				 */
-				netdev_warn(ndev, "TXB in Aborted state\n");
-				can_free_echo_skb(ndev, txtb_id, NULL);
-				stats->tx_dropped++;
-				break;
-			default:
-				/* Bug only if the first buffer is not finished, otherwise it is
-				 * pretty much expected.
-				 */
-				if (first) {
-					/* With hwts the poll looks here whenever
-					 * something is being transmitted: finding
-					 * nothing finished is normal.
-					 */
-					if (!priv->hwts)
-						netdev_err(ndev,
-							   "BUG: TXB#%u not in a finished state (0x%x)!\n",
-							   txtb_id, txtb_status);
-					spin_unlock_irqrestore(&priv->tx_lock, flags);
-					/* do not clear nor wake */
-					return echoes;
-				}
-				goto clear;
-			}
-			priv->txb_tail++;
-			done++;
-			first = false;
-			some_buffers_processed = true;
-			/* Adjust priorities *before* marking the buffer as empty. */
-			ctucan_rotate_txb_prio(ndev);
-			ctucan_give_txtb_cmd(priv, TXT_CMD_SET_EMPTY, txtb_id);
-		}
-clear:
-		spin_unlock_irqrestore(&priv->tx_lock, flags);
-
-		/* If no buffers were processed this time, we cannot clear - that would introduce
-		 * a race condition.
-		 */
-		if (some_buffers_processed && !priv->hwts) {
-			/* (With hwts the interrupt handler has cleared it already,
-			 * before the poll that brought us here was scheduled.)
-			 */
-			/* Clear the interrupt again. We do not want to receive again interrupt for
-			 * the buffer already handled. If it is the last finished one then it would
-			 * cause log of spurious interrupt.
-			 */
-			ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_TXBHCI);
-		}
-	} while (some_buffers_processed);
-
-	spin_lock_irqsave(&priv->tx_lock, flags);
-
-	/* Check if at least one TX buffer is free */
-	if (CTU_CAN_FD_TXTNF(priv))
-		netif_wake_queue(ndev);
-
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
-
-	return echoes;
-}
+EXPORT_SYMBOL(ctucan_irq_event);
 
 /**
  * ctucan_interrupt() - CAN Isr
  * @irq:	irq number
  * @dev_id:	device id pointer
  *
- * This is the CTU CAN FD ISR. It checks for the type of interrupt
- * and invokes the corresponding ISR.
+ * For an interrupt line shared with other cores that says nothing of which
+ * one it is: one read to find out.
  *
  * Return:
- * IRQ_NONE - If CAN device is in sleep mode, IRQ_HANDLED otherwise
+ * IRQ_NONE - not this core, IRQ_HANDLED otherwise
  */
 static irqreturn_t ctucan_interrupt(int irq, void *dev_id)
 {
 	struct net_device *ndev = (struct net_device *)dev_id;
 	struct ctucan_priv *priv = netdev_priv(ndev);
-	u32 isr, icr;
-	u32 imask;
-	int irq_loops;
 
-	for (irq_loops = 0; irq_loops < 10000; irq_loops++) {
-		/* Get the interrupt status */
-		isr = ctucan_read32(priv, CTUCANFD_INT_STAT);
-
-		if (!isr)
-			return irq_loops ? IRQ_HANDLED : IRQ_NONE;
-
-		/* Receive Buffer Not Empty Interrupt */
-		if (FIELD_GET(REG_INT_STAT_RBNEI, isr)) {
-			ctucan_netdev_dbg(ndev, "RXBNEI\n");
-			/* Mask RXBNEI the first, then clear interrupt and schedule NAPI. Even if
-			 * another IRQ fires, RBNEI will always be 0 (masked).
-			 */
-			icr = REG_INT_STAT_RBNEI;
-			ctucan_write32(priv, CTUCANFD_INT_MASK_SET, icr);
-			ctucan_write32(priv, CTUCANFD_INT_STAT, icr);
-			napi_schedule(&priv->napi);
-		}
-
-		/* TXT Buffer HW Command Interrupt */
-		if (FIELD_GET(REG_INT_STAT_TXBHCI, isr)) {
-			ctucan_netdev_dbg(ndev, "TXBHCI\n");
-			if (priv->hwts) {
-				/* Completed in the poll, see ctucan_tx_done(). The
-				 * poll goes by the buffers' status, not by this
-				 * flag, and runs after it has been cleared here, so
-				 * nothing that finishes in between gets lost.
-				 */
-				ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_TXBHCI);
-				napi_schedule(&priv->napi);
-			} else {
-				/* Cleared inside */
-				ctucan_tx_done(ndev, 0, INT_MAX);
-			}
-		}
-
-		/* Error interrupts */
-		if (FIELD_GET(REG_INT_STAT_EWLI, isr) ||
-		    FIELD_GET(REG_INT_STAT_FCSI, isr) ||
-		    FIELD_GET(REG_INT_STAT_ALI, isr)) {
-			icr = isr & (REG_INT_STAT_EWLI | REG_INT_STAT_FCSI | REG_INT_STAT_ALI);
-
-			ctucan_netdev_dbg(ndev, "some ERR interrupt: clearing 0x%08x\n", icr);
-			ctucan_write32(priv, CTUCANFD_INT_STAT, icr);
-			ctucan_err_interrupt(ndev, isr);
-		}
-		/* Bus error: mainline enables this one with berr-reporting but
-		 * never clears it. Here it is on for the first errors after a
-		 * start only, for the log.
-		 */
-		if (FIELD_GET(REG_INT_STAT_BEI, isr)) {
-			ctucan_write32(priv, CTUCANFD_INT_STAT, REG_INT_STAT_BEI);
-			ctucan_berr_diag(ndev);
-		}
-		/* Ignore RI, TI, LFI, RFI, BSI */
-	}
-
-	netdev_err(ndev, "%s: stuck interrupt (isr=0x%08x), stopping\n", __func__, isr);
-
-	if (FIELD_GET(REG_INT_STAT_TXBHCI, isr)) {
-		int i;
-
-		netdev_err(ndev, "txb_head=0x%08x txb_tail=0x%08x\n",
-			   priv->txb_head, priv->txb_tail);
-		for (i = 0; i < priv->ntxbufs; i++) {
-			u32 status = ctucan_get_tx_status(priv, i);
-
-			netdev_err(ndev, "txb[%d] txb status=0x%08x\n", i, status);
-		}
-	}
-
-	imask = 0xffffffff;
-	ctucan_write32(priv, CTUCANFD_INT_ENA_CLR, imask);
-	ctucan_write32(priv, CTUCANFD_INT_MASK_SET, imask);
+	if (!(ctucan_read32(priv, CTUCANFD_INT_STAT) & priv->int_ena))
+		return IRQ_NONE;
+	ctucan_irq_event(ndev);
 
 	return IRQ_HANDLED;
 }
@@ -1491,11 +1757,28 @@ static int ctucan_open(struct net_device *ndev)
 		goto err_open;
 	}
 
-	ret = request_irq(ndev->irq, ctucan_interrupt, priv->irq_flags, ndev->name, ndev);
-	if (ret < 0) {
-		netdev_err(ndev, "irq allocation for CAN failed\n");
-		goto err_irq;
+	if (!priv->ext_irq) {
+		ret = request_irq(ndev->irq, ctucan_interrupt, priv->irq_flags, ndev->name, ndev);
+		if (ret < 0) {
+			netdev_err(ndev, "irq allocation for CAN failed\n");
+			goto err_irq;
+		}
 	}
+
+	if (priv->hwts) {
+		int i;
+
+		priv->ts_valid = false;
+		for (i = 0; i < 3 && !priv->ts_valid; i++)
+			ctucan_ts_sample(priv);
+		schedule_delayed_work(&priv->ts_work, msecs_to_jiffies(CTUCAN_TS_PERIOD_MS));
+	}
+
+	/* The poll has to be there before the core can interrupt: the handler
+	 * leaves everything to it.
+	 */
+	can_rx_offload_enable(&priv->offload);
+	napi_enable(&priv->napi);
 
 	ret = ctucan_chip_start(ndev);
 	if (ret < 0) {
@@ -1504,14 +1787,16 @@ static int ctucan_open(struct net_device *ndev)
 	}
 
 	netdev_info(ndev, "ctu_can_fd device registered\n");
-	can_rx_offload_enable(&priv->offload);
-	napi_enable(&priv->napi);
 	netif_start_queue(ndev);
 
 	return 0;
 
 err_chip_start:
-	free_irq(ndev->irq, ndev);
+	napi_disable(&priv->napi);
+	can_rx_offload_disable(&priv->offload);
+	cancel_delayed_work_sync(&priv->ts_work);
+	if (!priv->ext_irq)
+		free_irq(ndev->irq, ndev);
 err_irq:
 	close_candev(ndev);
 err_open:
@@ -1532,9 +1817,14 @@ static int ctucan_close(struct net_device *ndev)
 	struct ctucan_priv *priv = netdev_priv(ndev);
 
 	netif_stop_queue(ndev);
+	timer_delete_sync(&priv->tx_timer);
 	napi_disable(&priv->napi);
 	ctucan_chip_stop(ndev);
-	free_irq(ndev->irq, ndev);
+	if (priv->ext_irq)
+		synchronize_irq(ndev->irq);
+	else
+		free_irq(ndev->irq, ndev);
+	cancel_delayed_work_sync(&priv->ts_work);
 	can_rx_offload_disable(&priv->offload);
 	skb_queue_purge(&priv->offload.skb_queue);
 	__skb_queue_purge(&priv->offload.skb_irq_queue);
@@ -1599,6 +1889,41 @@ static int ctucan_get_ts_info(struct net_device *ndev, struct kernel_ethtool_ts_
 	return can_ethtool_op_get_ts_info_hwts(ndev, info);
 }
 
+/* The line that hardware timestamps are turned into host time with, for
+ * checking it from outside: the counter value at the last reading, the host
+ * time (CLOCK_REALTIME, ns) for that count, the ppb that host time gains on
+ * the counter, the shortest reading in ns, and whether there is one yet.
+ */
+static ssize_t hwts_clock_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ctucan_priv *priv = netdev_priv(to_net_dev(dev));
+	unsigned int seq;
+	u64 count;
+	s64 real;
+	s32 ppb;
+	bool valid;
+
+	do {
+		seq = read_seqbegin(&priv->ts_lock);
+		valid = priv->ts_valid;
+		count = priv->ts_count;
+		real = priv->ts_real;
+		ppb = priv->ts_ppb;
+	} while (read_seqretry(&priv->ts_lock, seq));
+
+	return sysfs_emit(buf, "%llu %lld %d %u %d\n", count, real, ppb, priv->ts_rtt_min, valid);
+}
+static DEVICE_ATTR_RO(hwts_clock);
+
+static struct attribute *ctucan_attrs[] = {
+	&dev_attr_hwts_clock.attr,
+	NULL
+};
+
+static const struct attribute_group ctucan_attr_group = {
+	.attrs = ctucan_attrs,
+};
+
 static const struct net_device_ops ctucan_netdev_ops = {
 	.ndo_open	= ctucan_open,
 	.ndo_stop	= ctucan_close,
@@ -1652,12 +1977,18 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr, int irq, unsigne
 	int ret;
 
 	/* Create a CAN device instance */
+	if (ntxbufs > CTUCAN_MAX_TXTB)
+		return -EINVAL;
+
 	ndev = alloc_candev(sizeof(struct ctucan_priv), ntxbufs);
 	if (!ndev)
 		return -ENOMEM;
 
 	priv = netdev_priv(ndev);
 	spin_lock_init(&priv->tx_lock);
+	seqlock_init(&priv->ts_lock);
+	INIT_DELAYED_WORK(&priv->ts_work, ctucan_ts_work);
+	timer_setup(&priv->tx_timer, ctucan_tx_timer, 0);
 	INIT_LIST_HEAD(&priv->peers_on_pdev);
 	priv->ntxbufs = ntxbufs;
 	priv->dev = dev;
@@ -1687,6 +2018,7 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr, int irq, unsigne
 		set_drvdata_fnc(dev, ndev);
 	SET_NETDEV_DEV(ndev, dev);
 	ndev->netdev_ops = &ctucan_netdev_ops;
+	ndev->sysfs_groups[0] = &ctucan_attr_group;
 	ndev->ethtool_ops = &ctucan_ethtool_ops;
 
 	/* Getting the can_clk info */
@@ -1735,10 +2067,13 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr, int irq, unsigne
 		u32 rate = ctucan_read32(priv, CTUCANFD_TSCAP_RATE);
 		u32 nbuf = ctucan_read32(priv, CTUCANFD_TSCAP_NBUF);
 
-		if (rate && nbuf >= ntxbufs) {
+		if (rate >= 1000000 && nbuf >= ntxbufs) {
 			priv->hwts = true;
 			priv->hwts_rate = rate;
-			dev_info(dev, "hardware timestamps enabled, counter %u Hz\n", rate);
+			priv->txdone_words = ctucan_read32(priv, CTUCANFD_TSCAP_FEAT) &
+					     CTUCANFD_TSCAP_FEAT_TXDONE;
+			dev_info(dev, "hardware timestamps in host time, counter %u Hz%s\n", rate,
+				 priv->txdone_words ? "" : " (card without TXDONE words)");
 		} else {
 			dev_warn(dev, "timestamp capture block unusable (rate %u, %u latches)\n",
 				 rate, nbuf);

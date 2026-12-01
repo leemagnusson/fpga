@@ -8,6 +8,7 @@
 //   0x1000  TSCAP_ID    read-only, 0x54534C46 ("TSLF")
 //   0x1004  TSCAP_RATE  read-only, timestamp counter frequency in Hz
 //   0x1008  TSCAP_NBUF  read-only, number of TXT buffer timestamp latches
+//   0x100C  TSCAP_FEAT  read-only, bit 0: the TXDONE words below exist
 //   0x1010 + 8*i  TXTB_i timestamp low word  (i = 0..NBUF-1)
 //   0x1014 + 8*i  TXTB_i timestamp high word
 // The 64-bit timestamp is sampled on the core's SOF pulse (the same pulse
@@ -17,6 +18,12 @@
 // i. A frame that loses arbitration gets a fresh SOF sample on its retry.
 // A latch only changes on that buffer's next successful transmission, so the
 // driver can read the two words non-atomically while the buffer is in TX_OK.
+//   0x1040 + 4*i  TXDONE_i: bits 27:0 the low bits of TXTB_i's timestamp,
+//                 bits 31:28 a count of the frames transmitted from that
+//                 buffer. Both change together, so one read tells the host
+//                 whether its frame in buffer i is through (the count has
+//                 moved on) and when it started; the high bits of the time
+//                 the host knows (28 bits are 3.3 s at 80 MHz).
 // Writes in this range are accepted and ignored.
 `timescale 1 ns / 1 ps
 `default_nettype none
@@ -75,14 +82,17 @@ module can_wrap_bd #(
     wire [2:0]  tx_done_txtb;
     reg  [63:0] sof_ts = 64'd0;
     reg  [63:0] tx_ts [0:TXT_BUFS-1];
+    reg  [3:0]  tx_seq [0:TXT_BUFS-1];
     integer     k;
-    initial for (k = 0; k < TXT_BUFS; k = k + 1) tx_ts[k] = 64'd0;
+    initial for (k = 0; k < TXT_BUFS; k = k + 1) begin tx_ts[k] = 64'd0; tx_seq[k] = 4'd0; end
 
     always @(posedge s_axi_aclk) begin
         if (sof)
             sof_ts <= timestamp;
-        if (tx_done && tx_done_txtb < TXT_BUFS)
-            tx_ts[tx_done_txtb] <= sof_ts;
+        if (tx_done && tx_done_txtb < TXT_BUFS) begin
+            tx_ts[tx_done_txtb]  <= sof_ts;
+            tx_seq[tx_done_txtb] <= tx_seq[tx_done_txtb] + 4'd1;
+        end
     end
 
     // Local (non-core) register window: 0x1000-0x1FFF of this core's 16 KB.
@@ -99,9 +109,12 @@ module can_wrap_bd #(
             10'h000: local_rdata = 32'h54534C46;
             10'h001: local_rdata = TS_RATE_HZ;
             10'h002: local_rdata = TXT_BUFS;
+            10'h003: local_rdata = 32'h00000001;
             default:
                 if (local_q >= 9'd2 && local_q < 9'd2 + TXT_BUFS)
                     local_rdata = addr[2] ? tx_ts[local_buf][63:32] : tx_ts[local_buf][31:0];
+                else if (addr[11:2] >= 10'h010 && addr[11:2] < 10'h010 + TXT_BUFS)
+                    local_rdata = {tx_seq[addr[4:2]], tx_ts[addr[4:2]][27:0]};
         endcase
     end
 

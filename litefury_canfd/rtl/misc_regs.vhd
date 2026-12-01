@@ -10,6 +10,14 @@
 --                         a running light in the bootloader image)
 --   0x4058  TIMESTAMP_LO  read-only, free-running counter (CAN clock)
 --   0x405C  TIMESTAMP_HI  read-only
+--   0x4080  IRQ_SUM       read-only, bit i: core i's interrupt line is up now;
+--                         bit 31 always 1 (0 in images without this register).
+--                         One read tells the host which cores to look at.
+--   0x4084  PROBE         debug builds with LAT_PROBE (rtl/debug/lat_probe.v), else 0:
+--                         a write arms the probe for the next read request;
+--                         bit 0 reads 1 when that has been timed
+--   0x4088..0x4094        its results, 16 bits each from bit 0 up: t0, t1 / t2,
+--                         t3 / t4, t5 / transmitter idles, receiver idles
 --
 -- With HAS_FLASH (the artix_m2 card) it also gives the host the configuration
 -- flash, for firmware updates over PCIe (sw/flash.py, see rtl/flash_ctl.vhd):
@@ -75,6 +83,11 @@ entity misc_regs is
         timestamp     : out std_logic_vector(63 downto 0);
         link_up       : in  std_logic;
         can_irq       : in  std_logic_vector(NUM_CORES - 1 downto 0);
+
+        -- latency probe (debug builds; open otherwise)
+        probe_arm     : out std_logic;
+        probe_done    : in  std_logic := '0';
+        probe_data    : in  std_logic_vector(127 downto 0) := (others => '0');
         leds          : out std_logic_vector(3 downto 0);
 
         -- configuration flash (HAS_FLASH); the clock goes out through STARTUPE2
@@ -113,6 +126,12 @@ architecture rtl of misc_regs is
     constant ADDR_REBOOT : unsigned(15 downto 0) := x"4074";
     constant ADDR_TEMP   : unsigned(15 downto 0) := x"4078";
     constant ADDR_VCC    : unsigned(15 downto 0) := x"407C";
+    constant ADDR_IRQSUM : unsigned(15 downto 0) := x"4080";
+    constant ADDR_PROBE  : unsigned(15 downto 0) := x"4084";
+    constant ADDR_PROBE0 : unsigned(15 downto 0) := x"4088";
+    constant ADDR_PROBE1 : unsigned(15 downto 0) := x"408C";
+    constant ADDR_PROBE2 : unsigned(15 downto 0) := x"4090";
+    constant ADDR_PROBE3 : unsigned(15 downto 0) := x"4094";
 
     signal fl_ctl    : std_logic_vector(7 downto 0) := (others => '0');
     signal fl_tx     : std_logic_vector(31 downto 0) := (others => '0');
@@ -130,6 +149,8 @@ architecture rtl of misc_regs is
     signal chase     : std_logic_vector(3 downto 0);
 
     signal a2p_ie   : std_logic_vector(31 downto 0) := (others => '0');
+    signal probe_tgl    : std_logic := '0';
+    signal probe_done_s : std_logic_vector(1 downto 0) := "00";
     signal led_reg  : std_logic_vector(31 downto 0) := (others => '0');
     signal ts       : unsigned(63 downto 0) := (others => '0');
 
@@ -147,6 +168,7 @@ architecture rtl of misc_regs is
     signal link_up_s : std_logic_vector(1 downto 0) := "00";
     attribute ASYNC_REG : string;
     attribute ASYNC_REG of link_up_s : signal is "TRUE";
+    attribute ASYNC_REG of probe_done_s : signal is "TRUE";
 
 begin
 
@@ -160,6 +182,7 @@ begin
     s_axi_rresp   <= "00";
 
     irq_enable <= a2p_ie(0);
+    probe_arm  <= probe_tgl;
     rst        <= not s_axi_aresetn;
     fl_go      <= fl_ctl(4) xor fl_kick;
 
@@ -199,6 +222,7 @@ begin
     begin
         if rising_edge(s_axi_aclk) then
             link_up_s <= link_up_s(0) & link_up;
+            probe_done_s <= probe_done_s(0) & probe_done;
             ts <= ts + 1;
             if unsigned(can_irq) /= 0 then
                 irq_stretch <= (others => '1');
@@ -235,6 +259,9 @@ begin
                     end if;
                     if waddr = ADDR_FL_TX and wstrb_l = "1111" and fl_ctl(6) = '1' then
                         fl_kick <= not fl_kick;
+                    end if;
+                    if waddr = ADDR_PROBE then
+                        probe_tgl <= not probe_tgl;
                     end if;
                     if waddr = ADDR_REBOOT and wstrb_l = "1111" and wdata_l(31 downto 24) = x"B7" then
                         reboot      <= '1';
@@ -279,6 +306,15 @@ begin
                         when ADDR_IMAGE  => rdata <= image_id;
                         when ADDR_TEMP   => rdata <= x"0000" & temp_raw;
                         when ADDR_VCC    => rdata <= vccaux_raw & vccint_raw;
+                        when ADDR_IRQSUM =>
+                            rdata <= (others => '0');
+                            rdata(31) <= '1';
+                            rdata(NUM_CORES - 1 downto 0) <= can_irq;
+                        when ADDR_PROBE  => rdata <= x"0000000" & "000" & probe_done_s(1);
+                        when ADDR_PROBE0 => rdata <= probe_data(31 downto 0);
+                        when ADDR_PROBE1 => rdata <= probe_data(63 downto 32);
+                        when ADDR_PROBE2 => rdata <= probe_data(95 downto 64);
+                        when ADDR_PROBE3 => rdata <= probe_data(127 downto 96);
                         when others      => rdata <= (others => '0');
                     end case;
                 end if;
