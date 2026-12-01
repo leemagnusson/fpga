@@ -379,6 +379,11 @@ synthesis):
 | PCIe block, transmit side | 0.22 us | 0.14 us |
 | the read | 5.25 us | 4.25 us |
 
+Four lanes at 5 GT/s, for reference: 4.0 us a read, 0.2 us less than one
+lane, all of it in the PCIe block (0.08 us each way in place of 0.23 and
+0.14). That build missed timing by 0.13 ns and runs warmer (see the lane
+measurements above), so one lane stays the default.
+
 The link never went electrically idle between accesses (the probe counts
 that), so it is transit time, not a link waking up. At 5 GT/s the card runs
 no warmer, and the echo of a transmitted frame comes 21 to 30 us after the
@@ -395,7 +400,10 @@ when a node does appear, however old it is. Since 7.1.2 a frame that is not
 through 10 ms after it was queued is aborted and dropped
 (`/sys/module/ctucanfd/parameters/tx_timeout_ms`, 0 for never): it counts in
 `tx_aborted_errors` and sockets that ask for error frames get
-`CAN_ERR_TX_TIMEOUT`.
+`CAN_ERR_TX_TIMEOUT`. Checked on a port with nothing attached: single frames
+dropped 11 to 14 ms after the write, 300 frames at one every 5 ms all
+accepted and all dropped, `motor_util -f` over all four ports six times in a
+row without an error.
 
 The copy in `sw/driver/` also fixes a bug in the mainline receive poll that
 matters under load: when a poll used its whole quota and the receive buffer

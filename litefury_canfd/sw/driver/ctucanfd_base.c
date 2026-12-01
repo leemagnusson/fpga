@@ -1246,21 +1246,29 @@ static void ctucan_rotate_txb_prio(struct net_device *ndev)
  *   2. the buffers in use are asked whether their frame is through
  *      (ctucan_tx_look(): one read each with the card's TXDONE words)
  *   3. the interrupt status is read, once
- *   4. if it says so, the frames received are read
+ *   4. if it says so, the frames received are counted, the buffers in use
+ *      are asked again, and the frames are read
  *   5. what has been transmitted goes up
  *   6. the sources are enabled again
  *
  * That is two reads for a transmitted frame and three and the frame's words
- * for a received one. The order of 1 to 3 is what keeps it right:
+ * for a received one (with a frame of ours on its way at the time, two more).
+ * Both kinds go to the stack through priv->offload in the order of their
+ * start of frame times (not through netif_rx(): the per-CPU backlog behind
+ * that is emptied at the rate of one port's poll and overflowed with two
+ * ports under load). What keeps that order, and loses nothing:
  *
  * - a frame through after 1 raises TXBHCI again, so it is either seen in 2
  *   or interrupts after 6;
- * - a frame received before one of ours started was in the receive buffer
- *   before ours was through, so it shows in 3 for every frame of ours that 2
- *   found through. Such frames are read in 4 and go up first, by their start
- *   of frame times (the stack gets both kinds through priv->offload in that
- *   order; not through netif_rx(): the per-CPU backlog behind that is emptied
- *   at the rate of one port's poll and overflowed with two ports under load);
+ * - a received frame goes up after every frame of ours that started before
+ *   it: those were through before it was in the receive buffer, so asking
+ *   the buffers after counting it finds them (4), and their echoes go first.
+ *   (Up to 7.1.2 the buffers were asked before the count only, and under
+ *   load a frame or two in ten thousand overtook an echo.)
+ * - an echo goes up after every received frame that started before ours:
+ *   those were in the receive buffer before ours was through, so they show
+ *   in the status (3) or the count (4) that is read after the buffer said
+ *   so, and an echo only goes up by itself (5) when that read found nothing;
  * - RBNEI is a level, so a frame that comes in after 4 interrupts after 6.
  */
 
@@ -1324,6 +1332,14 @@ static void ctucan_tx_look(struct ctucan_priv *priv)
 		}
 		priv->tx_ok_ts[priv->tx_ok++] = ts;
 	}
+}
+
+/* Is a buffer in use that is not known to be through? */
+static bool ctucan_tx_unknown(struct ctucan_priv *priv)
+{
+	const unsigned int out = READ_ONCE(priv->txb_head) - READ_ONCE(priv->txb_tail);
+
+	return out <= priv->ntxbufs && out > priv->tx_ok;
 }
 
 /**
@@ -1518,14 +1534,13 @@ static int ctucan_rx_poll(struct napi_struct *napi, int quota)
 	const int room = priv->ntxbufs;
 	int work_done = 0;
 	int rounds = 0;
-	u32 framecnt, burst;
+	u32 framecnt;
 	bool again, idle;
 	int res;
 	u32 isr;
 
 look:
 	framecnt = 0;
-	burst = 0;
 	res = 1;
 	again = false;
 
@@ -1545,30 +1560,47 @@ look:
 
 	if (FIELD_GET(REG_INT_STAT_RBNEI, isr)) {
 		framecnt = FIELD_GET(REG_RX_STATUS_RXFRC, ctucan_read32(priv, CTUCANFD_RX_STATUS));
-		burst = framecnt;
-		while (framecnt && work_done + room < quota) {
-			int echoes = 0;
+		while (framecnt) {
+			u32 n = framecnt;
 
-			res = ctucan_rx(ndev, &echoes);
-			work_done += echoes;
+			/* A frame of ours that was on the bus before one of these
+			 * is through by now, since these have all been received:
+			 * the buffers not yet known to be through are asked, so
+			 * that their echoes go up first (ctucan_rx()).
+			 */
+			if (ctucan_tx_unknown(priv))
+				ctucan_tx_look(priv);
+			while (n && work_done + room < quota) {
+				int echoes = 0;
+
+				res = ctucan_rx(ndev, &echoes);
+				work_done += echoes;
+				if (res <= 0)
+					break;
+				work_done++;
+				n--;
+			}
 			if (res < 0) {		/* empty after all */
 				framecnt = 0;
 				res = 1;
 				break;
 			}
-			if (res == 0)		/* no memory for it now */
+			if (n) {		/* no room in this round, or no memory */
+				framecnt = n;
 				break;
-			work_done++;
-			/* One frame at a time, the usual case, is not followed by
-			 * a look for more: the next interrupts (RBNEI is a
-			 * level). After several the count is read again, which
-			 * keeps a busy bus in the poll.
-			 */
-			if (--framecnt == 0 && burst > 1) {
-				framecnt = FIELD_GET(REG_RX_STATUS_RXFRC,
-						     ctucan_read32(priv, CTUCANFD_RX_STATUS));
-				burst = framecnt;
 			}
+			/* One frame with nothing of ours about, the usual case, is
+			 * not followed by a look for more: the next one interrupts
+			 * (RBNEI is a level). Else the count is read again: echoes
+			 * may only go up when nothing has been received since their
+			 * buffers were asked, and it keeps a busy bus in the poll.
+			 */
+			if (framecnt == 1 && !priv->tx_ok && !ctucan_tx_unknown(priv)) {
+				framecnt = 0;
+				break;
+			}
+			framecnt = FIELD_GET(REG_RX_STATUS_RXFRC,
+					     ctucan_read32(priv, CTUCANFD_RX_STATUS));
 		}
 	}
 
@@ -1607,7 +1639,8 @@ look:
 	if (FIELD_GET(REG_INT_STAT_BEI, isr))
 		ctucan_berr_diag(ndev);
 
-	/* Nothing more received that could have been on the bus before them:
+	/* Nothing has been received since the buffers that are through were
+	 * asked (the status above said so, or the count that was read last):
 	 * what has been transmitted goes up.
 	 */
 	if (!framecnt && res > 0) {
