@@ -63,11 +63,22 @@ Pmod JA outputs:
 | JA1  | RX       | input from receiver U1, low while the line is negative    |
 | JA2  | TRIG0    | switch-selected trigger (SMA on the Pmod)                 |
 | JA3  | TRIG1    | BEACON, 100 ns                                            |
-| JA4  | TRIG2    | SSD (packet start), 100 ns                                |
+| JA4  | TRIG2    | transmit-opportunity marker (level, see below)            |
 | JA7  | TRIG3    | any error (ESDERR, ESDJAB, CRC, protocol, runt), 100 ns   |
 | JA8  | DE       | RS-485 driver enable, held low                            |
 | JA9  | TXD      | RS-485 driver data, unused                                |
 | JA10 | RXN      | input from receiver U2, low while the line is positive    |
+
+TRIG2 shows the PLCA transmit opportunities as the monitor counts them: low
+during the TO of an even node ID, high during an odd one, so there is an edge
+at every TO boundary (a ceded TO is 3.2 µs wide, a used one lasts as long as
+the transmission). The ID restarts at 0 after each beacon, so the pattern is
+the same in every cycle and stands still on a scope triggered on the beacon.
+The line is held high while a beacon is on the wire, so TO 0 always starts
+with a falling edge at the end of the beacon; count edges from there to get
+the node ID. It stays low without PLCA (no beacon for 100 ms). The edges come
+about 0.1 µs after the boundary on the wire, the time it takes to see that
+the line has gone silent.
 
 Seven-segment display: BTNU/BTND cycle the mode, the lit decimal point shows
 which (rightmost = mode 0). BTNC clears the error counters.

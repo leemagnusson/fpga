@@ -25,7 +25,7 @@ entity top is
         ja1_rx      : in  std_logic;   -- receiver U1 output (low: line negative)
         ja2_trig0   : out std_logic;   -- switch-selected trigger
         ja3_trig1   : out std_logic;   -- beacon
-        ja4_trig2   : out std_logic;   -- SSD (packet start)
+        ja4_trig2   : out std_logic;   -- transmit-opportunity marker (level, see t1s_monitor)
         ja7_trig3   : out std_logic;   -- any error
         ja8_de      : out std_logic;   -- RS-485 driver enable (kept off)
         ja9_txd     : out std_logic;   -- RS-485 driver data (unused)
@@ -108,7 +108,7 @@ begin
             ev_esd_jab => ev_esd_jab, ev_burst => ev_burst, ev_crc_err => ev_crc_err,
             ev_runt => ev_runt, ev_proto_err => ev_proto_err, ev_hb => ev_hb,
             ev_node => ev_node, carrier => carrier, in_packet => in_packet,
-            plca_synced => plca_synced, tx_id => tx_id, frame_octets => frame_octets);
+            plca_synced => plca_synced, to_mark => ja4_trig2, tx_id => tx_id, frame_octets => frame_octets);
 
     -- ---- trigger conditions ------------------------------------------------
     cond(0)  <= ev_beacon;
@@ -132,7 +132,6 @@ begin
     ja2_trig0 <= trig_long when sw(10) = '1' else trig_short;
 
     u_trig1 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, ev_beacon, ja3_trig1);
-    u_trig2 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, ev_ssd,    ja4_trig2);
     u_trig3 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, any_err,   ja7_trig3);
 
     ja8_de       <= '0';
