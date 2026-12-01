@@ -9,7 +9,8 @@
 #                   mainline ctucanfd_pci driver binds to; see README.md)
 #   VIVADO_JOBS     parallel jobs for synthesis/implementation (default 4)
 #   AXI_DATA_WIDTH  PCIe bridge AXI width, 64 or 128 (default 128)
-#   PCIE_GEN        1 (default) or 2
+#   PCIE_GEN        1 or 2: link speed, 2.5 or 5 GT/s (default 1 on the LiteFury,
+#                   2 on artix_m2, where it takes 1 us off every register read)
 #   PCIE_LANES      1, 2 or 4: lanes in the link (default 4 on the LiteFury, 1 on
 #                   artix_m2). The transceivers of the others are left out, which
 #                   saves power: about 15 C on the artix_m2 card, see README
@@ -20,6 +21,9 @@
 #                   by ../artix_m2_canfd/gen/xdc.py
 #   BD_POST_TCL     Tcl file sourced after bd.tcl (experiments)
 #   DEBUG_ILA       if set, add the free-licence ILA described in bd.tcl
+#   LAT_PROBE       if set, add rtl/debug/lat_probe.v, which times a register
+#                   read at six points inside the FPGA (read out with
+#                   sw/lat_probe.py; no JTAG needed)
 #   CI              if set, skip programming the board at the end
 #
 # Outputs, named like the other projects in this repo so CI treats them alike:
@@ -54,8 +58,12 @@ set jobs    [env_or VIVADO_JOBS 4]
 # x4 Gen1 (2026-11-03); 64 leaves about 0.3 ns of slack on the 125 MHz AXI
 # clock against 0.07 ns for 128, which is only worth having for Gen2.
 set ::axi_data_width [env_or AXI_DATA_WIDTH 128]
-# PCIe generation, 1 (default, closes timing) or 2 (see README on why not).
-set ::pcie_link_speed [expr {[env_or PCIE_GEN 1] == 2 ? "5.0_GT/s" : "2.5_GT/s"}]
+# PCIe generation. A register read is a round trip of which the link and the
+# PCIe block's share scales with the link's speed: on the artix_m2 card (in a
+# Thunderbolt enclosure) 5.25 us at Gen1 and 4.25 us at Gen2, at the same
+# temperature (README, "Latency"). Not measured on the LiteFury, which stays
+# at Gen1.
+set ::pcie_link_speed [expr {[env_or PCIE_GEN [expr {$::board eq "artix_m2" ? 2 : 1}]] == 2 ? "5.0_GT/s" : "2.5_GT/s"}]
 set ::pcie_lanes [env_or PCIE_LANES [expr {$::board eq "artix_m2" ? 1 : 4}]]
 if {$::pcie_lanes ni {1 2 4}} { error "PCIE_LANES must be 1, 2 or 4" }
 
@@ -84,13 +92,15 @@ if {[file exists $can_src/slf_rtl.yml]} {
     set_property library ctu_can_fd_rtl [get_files $can_files]
     add_files [list $here/rtl/can_wrap.vhd $here/rtl/can_wrap_bd.v]
 }
-if {[info exists ::env(DEBUG_ILA)]} { add_files [glob $here/rtl/debug/*.v] }
+if {[info exists ::env(DEBUG_ILA)]} { add_files [glob $here/rtl/debug/axi_tap_*.v] }
+if {[info exists ::env(LAT_PROBE)]} { add_files $here/rtl/debug/lat_probe.v }
 update_compile_order -fileset sources_1
 
 source $here/bd.tcl
 # Optional hook for experiments: a Tcl file run after the block design exists
 # (e.g. to tweak IP properties); it must leave the design validated and saved.
 if {[info exists ::env(BD_POST_TCL)]} { source $::env(BD_POST_TCL) }
+if {[info exists ::env(LAT_PROBE)]} { source $here/rtl/debug/lat_probe_bd.tcl }
 
 # Import the wrapper as a static source (the project is recreated on every
 # build, so it never goes stale). Its banner, like that of every other file
@@ -134,6 +144,10 @@ launch_runs synth_1 -jobs $jobs
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { error "synthesis failed" }
 
+if {[info exists ::env(LAT_PROBE)]} {
+    set eco [add_files -fileset utils_1 -norecurse $here/rtl/debug/lat_probe_eco.tcl]
+    set_property STEPS.OPT_DESIGN.TCL.PRE $eco [get_runs impl_1]
+}
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} { error "implementation failed" }

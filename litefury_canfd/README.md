@@ -14,15 +14,16 @@ host <-- PCIe x4 Gen1 --> AXI PCIe bridge --> BAR0: board registers (ID, irq ena
   `third_party/CTU-CAN-FD`.
 - Core clock 80 MHz, so 1 Mbit/s and 8 Mbit/s are exact integer divisions.
 - Interrupts via MSI (legacy INTx fallback).
-- PCIe x4 at Gen1 (2.5 GT/s) by default on the LiteFury (one lane on the
-  artix_m2 card, `PCIE_LANES`); `PCIE_GEN=2` builds Gen2. The
+- PCIe x4 at Gen1 (2.5 GT/s) by default on the LiteFury; one lane at Gen2
+  (5 GT/s) on the artix_m2 card (`PCIE_LANES`, `PCIE_GEN`). The
   bridge's AXI clock is 125 MHz either way. Timing on the -2L speed grade is
   tight in the bridge's unused AXI-to-PCIe slave path: Gen1 closes with
   0.07 ns of slack at the default 128-bit AXI width (0.3 ns with
   `AXI_DATA_WIDTH=64`), Gen2 with 0.07 ns now that narrow-burst support on
-  that unused port is off. A CAN card gains nothing from Gen2: CAN FD tops
-  out at 8 Mbit/s and register accesses are latency-bound, where Gen2 saves
-  well under 100 ns per read.
+  that unused port is off. The data rate is of no use to a CAN card, but a
+  register read is a round trip through the link and the PCIe block, and on
+  the artix_m2 card Gen2 takes 1 us off each (5.25 to 4.25 us, see Latency
+  below); that is why it is the default there.
 
 ## Hardware
 
@@ -279,8 +280,21 @@ the TX stamp is the SOF of the attempt that went through. The mainline driver di
 knows nothing of the TX latches, so `sw/driver/` carries the kernel v7.0
 driver with a small patch: it keeps the RX stamp, reads the TX latch for the
 echo frame, and advertises hardware timestamping through the kernel's
-generic CAN helpers. Timestamps are raw hardware time (the counter starts at
-FPGA configuration); there is no PTP clock yet.
+generic CAN helpers.
+
+Since driver 7.1.0 the hardware timestamp a socket gets is this host's time
+(CLOCK_REALTIME) for the counter value, not the count itself: the driver reads
+the counter four times a second, each reading between two readings of the
+host's clock, and keeps a line through those. A reading is a round trip to the
+card (5.2 us through Thunderbolt) and is taken to have happened in its middle,
+so the host time is off by a fixed part of that at most; from frame to frame
+it is steady (0.15 us rms against independent readings from user space).
+`/sys/class/net/canN/hwts_clock` shows the line (counter value, host ns for
+it, ppb, shortest reading in ns, valid). There is no PTP clock device.
+`motor_util time_sync` uses an interface's hardware time when it is host time,
+so with this the nodes get the start of the SYNC frame to the microsecond
+(node clock against host time: 171 us ahead before, within 4 us at one SYNC a
+second after, limited by how the node follows its crystal).
 
 ```sh
 cd sw/driver && make -C /lib/modules/$(uname -r)/build M=$PWD modules
@@ -308,6 +322,88 @@ frames each way identical and in order, no line of 31705 captured out of
 order, no overruns or drops; and with 1 kHz request/reply traffic to a motor
 driver: 0 of 7981 lines out of order, against a reversed pair on almost every
 exchange at start-up before.
+
+#### Latency
+
+Over PCIe through Thunderbolt every register read is a round trip of 5.2 us,
+and mainline reads the core's status at every step: 13 reads between the end
+of a transmitted frame and its echo reaching a socket (78 us), 19 for a
+received frame of 24 bytes (101 us), three on the way to sending one. On top
+of that an interrupt that finds its CPU in a deep idle state waits for it to
+wake up (up to 170 us more at one frame a second). Since 7.1.0, with an FPGA
+image from the same date:
+
+- the interrupt handler reads one register of the card that says which cores
+  are interrupting (`IRQ_SUM`, BAR0 0x4080), turns those cores' interrupt
+  sources off and schedules their poll. Everything else happens in the poll,
+  which enables the sources again when it is through;
+- a transmitted frame is completed with two reads: the capture block's
+  `TXDONE` word of the buffer (0x1040 + 4*i in the core's window: a count of
+  frames sent from it and the low 28 bits of the start-of-frame time, which
+  change together) and the interrupt status. A received frame costs the
+  status, the frame count and its own words;
+- sending reads nothing: the driver counts the buffers it has in use;
+- the CPU that the card's interrupt goes to is kept out of idle states that
+  take more than 20 us to leave (module parameter `idle_latency_us`, -1 for no
+  limit; `idle_latency_all=1` does the same for all CPUs, which also covers
+  the thread that a frame wakes up but costs more power).
+
+Measured with `motor_util time_sync` (a SYNC frame, then a follow up that the
+program sends when the echo of the SYNC has come back): echo 25 to 42 us after
+the end of the frame (was 78 to 250), follow up starting 71 to 110 us after
+the SYNC started when the program's thread is on a CPU that is awake (was 142
+to 474), and 130 to 280 us in the quarter of cases where it is not. A received
+24 byte frame reaches a socket 76 or 94 us after its end (was 101 to 150); the
+94 goes away when something else keeps the link to the card busy, so it is
+probably the Thunderbolt link leaving a low power state. With an older FPGA
+image the driver falls back to one status read per core in the handler and to
+the status and latch reads for transmitted frames.
+
+Where a register read spends its 5.25 us (card in a Thunderbolt enclosure
+behind a dock, link at 2.5 GT/s), from configuration reads to each bridge on
+the way and from a probe in the FPGA (`LAT_PROBE=1` builds, read out with
+`sw/lat_probe.py`; `rtl/debug/lat_probe.v` times one read at six points and
+`rtl/debug/lat_probe_eco.tcl` connects it to nets inside the bridge IP after
+synthesis):
+
+| part | 2.5 GT/s | 5 GT/s (`PCIE_GEN=2`) |
+|---|---|---|
+| CPU, root port, the laptop's Thunderbolt controller | 0.95 us | 0.95 us |
+| dock | 0.85 us | 0.85 us |
+| enclosure | 0.85 us | 0.85 us |
+| enclosure's port, the link, the FPGA's transceiver (the rest) | 1.6 us | 0.85 us |
+| PCIe block, receive side | 0.41 us | 0.23 us |
+| AXI bridge, request to read address | 0.10 us | 0.10 us |
+| SmartConnect, clock crossing to 80 MHz, register, and back | 0.18 us | 0.18 us |
+| AXI bridge, read data to completion | 0.06 us | 0.06 us |
+| PCIe block, transmit side | 0.22 us | 0.14 us |
+| the read | 5.25 us | 4.25 us |
+
+Four lanes at 5 GT/s, for reference: 4.0 us a read, 0.2 us less than one
+lane, all of it in the PCIe block (0.08 us each way in place of 0.23 and
+0.14). That build missed timing by 0.13 ns and runs warmer (see the lane
+measurements above), so one lane stays the default.
+
+The link never went electrically idle between accesses (the probe counts
+that), so it is transit time, not a link waking up. At 5 GT/s the card runs
+no warmer, and the echo of a transmitted frame comes 21 to 30 us after the
+frame, the follow up of `motor_util time_sync` 70 to 85 us after the start of
+the SYNC (program pinned to the interrupt's CPU).
+
+#### Frames that nobody acknowledges
+
+A frame without an acknowledgement is sent again for as long as the interface
+is up. On a port with no node the four transmit buffers and the queue behind
+them fill with such frames, later writes fail with `ENOBUFS` (`motor_util -f`
+on all interfaces, the second time round), and what is still waiting goes out
+when a node does appear, however old it is. Since 7.1.2 a frame that is not
+through 10 ms after it was queued is aborted and dropped
+(`/sys/module/ctucanfd/parameters/tx_timeout_ms`, 0 for never): it counts in
+`tx_aborted_errors` and sockets that ask for error frames get
+`CAN_ERR_TX_TIMEOUT`. Checked on a port with nothing attached: single frames
+dropped 11 to 14 ms after the write, 300 frames at one every 5 ms all
+accepted and all dropped, `motor_util -f` over all four ports six times in a
+row without an error.
 
 The copy in `sw/driver/` also fixes a bug in the mainline receive poll that
 matters under load: when a poll used its whole quota and the receive buffer
@@ -365,8 +461,8 @@ all cores share the one interrupt.
 `rtl/can_wrap_bd.v` presents it to the block design as an AXI4-Lite slave
 and bridges to the core's APB4 port, and answers offsets 0x1000-0x1FFF
 itself with the TX timestamp capture block (0x1000 signature `0x54534C46`,
-0x1004 counter rate in Hz, 0x1008 latch count, 0x1010 + 8*i the 64-bit stamp
-of TXT buffer i). The core's top level gets three extra outputs for this
+0x1004 counter rate in Hz, 0x1008 latch count, 0x100C features, 0x1010 + 8*i
+the 64-bit stamp of TXT buffer i, 0x1040 + 4*i its `TXDONE` word). The core's top level gets three extra outputs for this
 (`tx_done`, `tx_done_txtb_index`, `sof`, exported from existing internal
 signals) via the override `rtl/ctu_can_fd_top.vhd`; `rtl/can_wrap.vhd` instantiates the
 core itself, whose RTL is compiled into its own library `ctu_can_fd_rtl`

@@ -24,13 +24,18 @@
 #include <linux/can/rx-offload.h>
 #include <linux/can/dev.h>
 #include <linux/list.h>
+#include <linux/seqlock.h>
+#include <linux/timer.h>
+#include <linux/workqueue.h>
 
 enum ctu_can_fd_can_registers;
 
 /* Version of this out-of-tree copy (mainline driver of Linux 7.0 plus the
  * changes listed in the README of litefury_canfd); also the DKMS version.
  */
-#define CTUCANFD_FPGA2_VERSION "7.0.4"
+#define CTUCANFD_FPGA2_VERSION "7.1.3"
+
+#define CTUCAN_MAX_TXTB 8
 
 struct ctucan_priv {
 	struct can_priv can; /* must be first member! */
@@ -56,15 +61,34 @@ struct ctucan_priv {
 
 	u32 rxfrm_first_word;
 
-	/* With hwts, finished TXT buffers are completed from the receive poll
-	 * in start-of-frame order with the received frames (ctucan_tx_done).
-	 * The timestamp of the oldest finished buffer is read once and kept
-	 * here; protected by tx_lock.
+	/* The interrupt handler only quiets the core and schedules the poll,
+	 * which does everything and enables these sources again when it is
+	 * through. ext_irq: the bus glue owns the interrupt and calls
+	 * ctucan_irq_event() for the cores whose line is up.
 	 */
-	bool tx_peeked;
-	ktime_t tx_peek_ts;
-	/* ... and both are handed to the stack through this queue, which has
-	 * its own NAPI instance. Only the receive poll puts frames into it.
+	u32 int_ena;
+	bool ext_irq;
+
+	/* Transmitted frames are completed in the poll, in start-of-frame
+	 * order with the received ones. tx_ok buffers from txb_tail on are
+	 * known to be through, with these timestamps (counter values); only
+	 * the poll touches them. txdone_words: the card has a word for each
+	 * buffer that tells both in one read (tx_seq is its count field when
+	 * last read).
+	 */
+	unsigned int tx_ok;
+	u64 tx_ok_ts[CTUCAN_MAX_TXTB];
+	bool txdone_words;
+	u8 tx_seq[CTUCAN_MAX_TXTB];
+	/* A frame that is not through tx_timeout_ms after it was queued is
+	 * aborted (ctucan_tx_timer): when each buffer was given its frame, in
+	 * jiffies, and which have been told to abort; under tx_lock.
+	 */
+	struct timer_list tx_timer;
+	unsigned long tx_stamp[CTUCAN_MAX_TXTB];
+	u32 tx_aborted;
+	/* ... and both kinds are handed to the stack through this queue, which
+	 * has its own NAPI instance. Only the poll puts frames into it.
 	 */
 	struct can_rx_offload offload;
 
@@ -79,6 +103,21 @@ struct ctucan_priv {
 	 */
 	bool hwts;
 	u32 hwts_rate;
+
+	/* The card's counter against this host's clock, so that hardware
+	 * timestamps are host time (ctucan_ts_sample): the counter was
+	 * ts_count at ts_real (CLOCK_REALTIME, ns) and ts_mono
+	 * (CLOCK_MONOTONIC), and host time gains ts_ppb on it.
+	 */
+	seqlock_t ts_lock;
+	struct delayed_work ts_work;
+	u64 ts_count;
+	s64 ts_real;
+	s64 ts_mono;
+	s32 ts_ppb;
+	u32 ts_rtt_min;
+	bool ts_valid;
+	bool ts_rate_ok;
 
 	struct list_head peers_on_pdev;
 };
@@ -105,6 +144,9 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr,
 			int pm_enable_call,
 			void (*set_drvdata_fnc)(struct device *dev,
 						struct net_device *ndev));
+
+/* For glue that owns the interrupt (priv->ext_irq): this core's line is up */
+void ctucan_irq_event(struct net_device *ndev);
 
 int ctucan_suspend(struct device *dev) __maybe_unused;
 int ctucan_resume(struct device *dev) __maybe_unused;
