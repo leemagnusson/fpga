@@ -93,6 +93,7 @@ architecture rtl of top is
     signal oled_ev   : std_logic_vector(N_RATES - 1 downto 0);
     signal disp_val  : std_logic_vector(15 downto 0);
     signal disp_dp   : std_logic_vector(3 downto 0);
+    signal disp_pair : std_logic;
 
     -- timing-jitter SQI+ (one result per transmission)
     signal clk_fast, clk_f90, clk_div, clk_locked : std_logic;
@@ -290,7 +291,11 @@ begin
                 end if;
             end if;
             if var_valid = '1' then
-                sqi_var <= var_x256(15 downto 0);
+                if var_x256(19 downto 16) /= 0 then
+                    sqi_var <= (others => '1');
+                else
+                    sqi_var <= var_x256(15 downto 0);
+                end if;
             end if;
             if sec_tick = '1' then
                 sqi_min_1s  <= sqi_min_acc;
@@ -305,7 +310,8 @@ begin
         std_logic_vector(crc_errs)   when "010",  -- CRC errors since reset
         std_logic_vector(proto_errs) when "011",  -- protocol errors since reset
         "000" & std_logic_vector(sqi_min_1s) & "000" & std_logic_vector(sqi_last) when "100",  -- SQI+ worst/1 s, last
-        std_logic_vector(sqi_var)    when others; -- jitter variance S*256/N of the last transmission, hex
+        std_logic_vector(sqi_var)    when others; -- jitter variance S*256/N of the last transmission
+    disp_pair <= '1' when mode = 4 else '0';      -- two two-digit numbers
     disp_dp <= "0001" when mode = 0 else
                "0010" when mode = 1 else
                "0100" when mode = 2 else
@@ -314,7 +320,7 @@ begin
                "1100";
 
     u_seg : entity work.seg7
-        port map (clk => clk, value => disp_val, dp => disp_dp, seg => seg, dp_o => dp, an => an);
+        port map (clk => clk, value => disp_val, pair => disp_pair, dp => disp_dp, seg => seg, dp_o => dp, an => an);
 
     -- ---- OLED status screen (Pmod JB) -------------------------------------------
     -- slot 13: heartbeat runs (T1S) / frames with an extended identifier (CAN)
