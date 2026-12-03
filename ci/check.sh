@@ -107,8 +107,12 @@ t1s_rtl="t1s_trigger/rtl/t1s_pkg.vhd t1s_trigger/rtl/oversample_in.vhd t1s_trigg
     t1s_trigger/rtl/trig_screen.vhd t1s_trigger/rtl/oled_ssd1331.vhd t1s_trigger/rtl/oled_status.vhd \
     t1s_trigger/rtl/top.vhd"
 # shellcheck disable=SC2086
-ghdl -a $GHDL_FLAGS $t1s_rtl t1s_trigger/sim/tb_top.vhd t1s_trigger/sim/tb_oled.vhd t1s_trigger/sim/tb_sqi.vhd
+ghdl -a $GHDL_FLAGS $t1s_rtl t1s_trigger/sim/tb_top.vhd t1s_trigger/sim/tb_oled.vhd t1s_trigger/sim/tb_sqi.vhd t1s_trigger/sim/tb_seg7.vhd
 ghdl --elab-run $GHDL_FLAGS tb_top --ieee-asserts=disable-at-0 --assert-level=error
+endgroup
+
+group "t1s_trigger: run tb_seg7 (GHDL), decimal seven-segment display"
+ghdl --elab-run $GHDL_FLAGS tb_seg7 --assert-level=error
 endgroup
 
 group "t1s_trigger: run tb_sqi (GHDL), timing-jitter SQI+"

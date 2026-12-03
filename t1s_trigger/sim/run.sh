@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run both testbenches with GHDL. Locally without GHDL installed:
+# Run the testbenches with GHDL. Locally without GHDL installed:
 #   docker run --rm --user "$(id -u)" -v "$PWD/..":/src -w /src/t1s_trigger hdlc/ghdl:yosys sim/run.sh
 # tb_oled leaves sim/oled_frame.ppm (python3 sim/ppm2png.py sim/oled_frame.ppm frame.png to view).
 #
@@ -32,9 +32,10 @@ rtl="rtl/t1s_pkg.vhd rtl/oversample_in.vhd rtl/edge_time.vhd rtl/sqi_calc.vhd rt
      rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/top.vhd"
 ghdl -a --std=08 --workdir="$work" --work=unisim ../ci/unisim_stub.vhd   # vendor primitive stand-ins
 # shellcheck disable=SC2086
-ghdl -a --std=08 --workdir="$work" -P"$work" $rtl sim/tb_top.vhd sim/tb_oled.vhd sim/tb_sqi.vhd
+ghdl -a --std=08 --workdir="$work" -P"$work" $rtl sim/tb_top.vhd sim/tb_oled.vhd sim/tb_sqi.vhd sim/tb_seg7.vhd
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_top --ieee-asserts=disable-at-0 --assert-level=failure \
      $(dump tb_top) "${args[@]}"
+ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_seg7 --assert-level=failure
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_sqi --ieee-asserts=disable-at-0 --assert-level=failure \
      $(dump tb_sqi) "${args[@]}"
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_oled --ieee-asserts=disable-at-0 --assert-level=failure \
