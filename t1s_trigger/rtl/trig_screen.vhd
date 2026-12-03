@@ -19,6 +19,10 @@
 -- 2 ssd, 3 sfd, 4 esd_ok, 5 esd_err, 6 esd_jab, 7 burst, 8 crc_err,
 -- 9 proto_err|runt, 10 node, 11 trig0, 12 any_err, 13 hb.
 --
+-- On a CAN bus (mode_can = '1') the header reads CAN instead of PLCA/CSMA, the
+-- same 14 slots show SOF FDF BRS ACK EOK ESI / NAK OVL CRC STF ID TRG /
+-- ERR EXT (see the README for what each counts) and the SQI+ bar is blank.
+--
 -- The pixel interface matches oled_ssd1331: px_rgb answers px_x/px_y two
 -- clocks later.
 library ieee;
@@ -42,6 +46,7 @@ entity trig_screen is
         clk         : in  std_logic;
         sw          : in  std_logic_vector(15 downto 0);
         plca_synced : in  std_logic;
+        mode_can    : in  std_logic := '0';                           -- '1': CAN labels (see below)
         rates       : in  t_rates(0 to N_RATES - 1);
         sqi_last    : in  unsigned(4 downto 0) := (others => '0');   -- SQI+ of the last transmission
         sqi_min     : in  unsigned(4 downto 0) := (others => '0');   -- worst SQI+ in the last second
@@ -88,6 +93,7 @@ architecture rtl of trig_screen is
     constant HDR_NS : t_text(0 to 15) := text("100NS ID=  PLCA ");
     constant HDR_US : t_text(0 to 15) := text("  1US ID=  PLCA ");
     constant CSMA   : t_text(0 to 3)  := text("CSMA");
+    constant CAN    : t_text(0 to 3)  := text("CAN ");
 
     -- the 14 entries: name, rate index, switch (-1 = always on), colour when on
     type t_entry is record
@@ -103,6 +109,12 @@ architecture rtl of trig_screen is
         (text("JAB"), 6, 6, C_WHITE), (text("BRS"), 7, 7, C_WHITE), (text("CRC"), 8, 8, C_WHITE),
         (text("PRT"), 9, 9, C_WHITE), (text("ID "), 10, 11, C_WHITE), (text("TRG"), 11, -1, C_CYAN),
         (text("ERR"), 12, -1, C_CYAN), (text("HB "), 13, -1, C_WHITE));
+    -- the same slots on a CAN bus
+    type t_names is array (0 to 13) of t_text(0 to 2);
+    constant CAN_NAMES : t_names := (
+        text("SOF"), text("FDF"), text("BRS"), text("ACK"), text("EOK"), text("ESI"),
+        text("NAK"), text("OVL"), text("CRC"), text("STF"), text("ID "), text("TRG"),
+        text("ERR"), text("EXT"));
     -- entry i sits at (row, col): 0..5 left column rows 1..6, 6..11 right column, 12/13 row 7
     function entry_pos(i : natural) return natural is
     begin
@@ -169,13 +181,15 @@ begin
 
             -- header
             if sw(10) = '1' then hdr := HDR_US; else hdr := HDR_NS; end if;
-            if plca_synced = '0' then hdr(11 to 14) := CSMA; end if;
+            if mode_can = '1' then hdr(11 to 14) := CAN;
+            elsif plca_synced = '0' then hdr(11 to 14) := CSMA;
+            end if;
             for i in 0 to 15 loop
                 scr_ch(i)  <= hdr(i);
                 scr_col(i) <= C_YELLOW;
             end loop;
             scr_ch(9) <= hex_char(unsigned(sw(15 downto 12)));
-            if plca_synced = '1' then
+            if plca_synced = '1' or mode_can = '1' then
                 for i in 11 to 14 loop scr_col(i) <= C_GREEN; end loop;
             else
                 for i in 11 to 14 loop scr_col(i) <= C_GREY; end loop;
@@ -192,7 +206,11 @@ begin
                 end if;
                 if lit then c := e.col; else c := C_GREY; end if;
                 for k in 0 to 2 loop
-                    scr_ch(p + k)  <= e.name(k);
+                    if mode_can = '1' then
+                        scr_ch(p + k) <= CAN_NAMES(i)(k);
+                    else
+                        scr_ch(p + k) <= e.name(k);
+                    end if;
                     scr_col(p + k) <= c;
                 end loop;
                 if i = 10 then                              -- "ID5"
@@ -233,7 +251,7 @@ begin
             end if;
             cx_r  <= m.cx;
             col_r <= scr_col(idx);
-            bar_row_r <= '1' when px_y = 63 and px_x < 96 else '0';
+            bar_row_r <= '1' when px_y = 63 and px_x < 96 and mode_can = '0' else '0';
             x_r   <= px_x;
             bar_end <= resize(sqi_last, 7) + resize(sqi_last & '0', 7);   -- 3 * sqi
             mark_x  <= resize(sqi_min, 7) + resize(sqi_min & '0', 7);

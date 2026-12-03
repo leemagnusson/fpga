@@ -1,5 +1,7 @@
--- Basys 3 top level: 10BASE-T1S line monitor with switch-selected trigger
--- outputs. See README.md for the switch, LED and Pmod assignments.
+-- Basys 3 top level: 10BASE-T1S / CAN FD line monitor with switch-selected
+-- trigger outputs. The same tap Pmod works on either bus; proto_detect tells
+-- them apart and the events of the bus in use drive the triggers, LEDs,
+-- counters and the OLED. See README.md for the switch, LED and Pmod assignments.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -24,8 +26,8 @@ entity top is
         -- Pmod JA (t1s_tap Pmod)
         ja1_rx      : in  std_logic;   -- receiver U1 output (low: line negative)
         ja2_trig0   : out std_logic;   -- switch-selected trigger
-        ja3_trig1   : out std_logic;   -- beacon
-        ja4_trig2   : out std_logic;   -- transmit-opportunity marker (level, see t1s_monitor)
+        ja3_trig1   : out std_logic;   -- beacon (T1S) / start of frame (CAN)
+        ja4_trig2   : out std_logic;   -- level: transmit-opportunity marker (T1S, see t1s_monitor) / data phase (CAN)
         ja7_trig3   : out std_logic;   -- any error
         ja8_de      : out std_logic;   -- RS-485 driver enable (kept off)
         ja9_txd     : out std_logic;   -- RS-485 driver data (unused)
@@ -55,6 +57,21 @@ architecture rtl of top is
     signal sel_id : unsigned(7 downto 0);
 
     signal any_err  : std_logic;
+    signal t_cond, c_cond : std_logic_vector(N_COND - 1 downto 0);   -- conditions of each bus
+    signal t_any_err, c_any_err : std_logic;
+    signal t_to_mark : std_logic;
+
+    -- protocol autodetect and the CAN FD decoder
+    signal mode_can, can_rxd : std_logic;
+    signal c_sof, c_arb, c_fdf, c_brs, c_esi, c_ack, c_nak, c_ok, c_ovl,
+           c_crc, c_stuff, c_form : std_logic;
+    signal c_busy, c_fast, c_ide : std_logic;
+    signal c_id     : std_logic_vector(28 downto 0);
+    signal c_idlow  : std_logic_vector(3 downto 0);
+    signal c_idlast : std_logic_vector(3 downto 0) := (others => '0');
+    signal blink    : std_logic := '0';
+    signal activity : std_logic;
+    signal slot13   : std_logic;
     signal trig_hit : std_logic;
     signal trig_short, trig_long : std_logic;
     signal led_cond : std_logic_vector(9 downto 0);
@@ -108,30 +125,72 @@ begin
             ev_esd_jab => ev_esd_jab, ev_burst => ev_burst, ev_crc_err => ev_crc_err,
             ev_runt => ev_runt, ev_proto_err => ev_proto_err, ev_hb => ev_hb,
             ev_node => ev_node, carrier => carrier, in_packet => in_packet,
-            plca_synced => plca_synced, to_mark => ja4_trig2, tx_id => tx_id, frame_octets => frame_octets);
+            plca_synced => plca_synced, to_mark => t_to_mark, tx_id => tx_id, frame_octets => frame_octets);
 
-    -- ---- trigger conditions ------------------------------------------------
-    cond(0)  <= ev_beacon;
-    cond(1)  <= ev_commit;
-    cond(2)  <= ev_ssd;
-    cond(3)  <= ev_sfd;
-    cond(4)  <= ev_esd_ok;
-    cond(5)  <= ev_esd_err;
-    cond(6)  <= ev_esd_jab;
-    cond(7)  <= ev_burst;
-    cond(8)  <= ev_crc_err;
-    cond(9)  <= ev_proto_err or ev_runt;
-    cond(10) <= '0';                      -- SW10 selects the pulse width
-    cond(11) <= ev_node;
+    -- ---- which bus is it, and the CAN FD decoder ---------------------------
+    u_det : entity work.proto_detect
+        port map (clk => clk, rx_i => rx_p, rxn_i => rxn_p, mode_can => mode_can, can_rxd => can_rxd);
+
+    u_can : entity work.canfd_rx
+        port map (
+            clk => clk, en => mode_can, rxd => can_rxd,
+            ev_sof => c_sof, ev_arb => c_arb, ev_fdf => c_fdf, ev_brs => c_brs, ev_esi => c_esi,
+            ev_ack => c_ack, ev_nak => c_nak, ev_ok => c_ok, ev_ovl => c_ovl,
+            ev_crc_err => c_crc, ev_stuff_err => c_stuff, ev_form_err => c_form,
+            busy => c_busy, data_phase => c_fast, id => c_id, ide => c_ide,
+            fdf => open, brs => open, dlc => open);
+
+    -- the four ID switches are compared with the low four bits of the identifier
+    c_idlow <= c_id(3 downto 0) when c_ide = '1' else c_id(21 downto 18);
+
+    -- ---- trigger conditions, index = switch -------------------------------
+    t_cond(0)  <= ev_beacon;
+    t_cond(1)  <= ev_commit;
+    t_cond(2)  <= ev_ssd;
+    t_cond(3)  <= ev_sfd;
+    t_cond(4)  <= ev_esd_ok;
+    t_cond(5)  <= ev_esd_err;
+    t_cond(6)  <= ev_esd_jab;
+    t_cond(7)  <= ev_burst;
+    t_cond(8)  <= ev_crc_err;
+    t_cond(9)  <= ev_proto_err or ev_runt;
+    t_cond(10) <= '0';                      -- SW10 selects the pulse width
+    t_cond(11) <= ev_node;
+    t_any_err  <= ev_esd_err or ev_esd_jab or ev_crc_err or ev_proto_err or ev_runt;
+
+    -- the same switches on a CAN bus; 4, 8 and 9 keep their meaning
+    c_cond(0)  <= c_sof;
+    c_cond(1)  <= c_fdf;
+    c_cond(2)  <= c_brs;
+    c_cond(3)  <= c_ack;
+    c_cond(4)  <= c_ok;
+    c_cond(5)  <= c_esi;
+    c_cond(6)  <= c_nak;
+    c_cond(7)  <= c_ovl;
+    c_cond(8)  <= c_crc;
+    c_cond(9)  <= c_stuff or c_form;
+    c_cond(10) <= '0';
+    c_cond(11) <= c_arb when c_idlow = sw(15 downto 12) else '0';
+    c_any_err  <= c_crc or c_stuff or c_form or c_nak;
+
+    activity <= c_busy when mode_can = '1' else carrier;
+    slot13   <= (c_arb and c_ide) when mode_can = '1' else ev_hb;
+    cond    <= c_cond when mode_can = '1' else t_cond;
+    any_err <= c_any_err when mode_can = '1' else t_any_err;
 
     trig_hit <= '1' when (cond and sw(N_COND - 1 downto 0)) /= (cond'range => '0') else '0';
-    any_err  <= ev_esd_err or ev_esd_jab or ev_crc_err or ev_proto_err or ev_runt;
 
     u_trig_short : entity work.pulse_stretch generic map (LEN => 10)   port map (clk, trig_hit, trig_short);
     u_trig_long  : entity work.pulse_stretch generic map (LEN => 100)  port map (clk, trig_hit, trig_long);
     ja2_trig0 <= trig_long when sw(10) = '1' else trig_short;
 
-    u_trig1 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, ev_beacon, ja3_trig1);
+    u_trig1 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, cond(0), ja3_trig1);
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if mode_can = '1' then ja4_trig2 <= c_fast; else ja4_trig2 <= t_to_mark; end if;
+        end if;
+    end process;
     u_trig3 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, any_err,   ja7_trig3);
 
     ja8_de       <= '0';
@@ -143,12 +202,12 @@ begin
             port map (clk, cond(i), led_cond(i));
     end generate;
     u_led_car : entity work.pulse_stretch generic map (LEN => C_CLK_HZ / 20)
-        port map (clk, carrier, led_carrier);
+        port map (clk, activity, led_carrier);
 
     led(9 downto 0)   <= led_cond;
-    led(10)           <= plca_synced;
+    led(10)           <= blink when mode_can = '1' else plca_synced;   -- blinking: CAN mode
     led(11)           <= led_carrier;
-    led(15 downto 12) <= std_logic_vector(tx_id(3 downto 0));
+    led(15 downto 12) <= c_idlast when mode_can = '1' else std_logic_vector(tx_id(3 downto 0));
 
     -- ---- buttons -------------------------------------------------------------
     process (clk)
@@ -185,15 +244,22 @@ begin
             end if;
 
             if sec_tick = '1' then
+                blink <= not blink;
+            end if;
+            if c_arb = '1' then
+                c_idlast <= c_idlow;
+            end if;
+
+            if sec_tick = '1' then
                 frames_ps  <= frames_acc;
                 beacons_ps <= beacons_acc;
                 frames_acc  <= (others => '0');
                 beacons_acc <= (others => '0');
             else
-                if ev_esd_ok = '1' and frames_acc /= 65535 then
+                if cond(4) = '1' and frames_acc /= 65535 then      -- good frames
                     frames_acc <= frames_acc + 1;
                 end if;
-                if ev_beacon = '1' and beacons_acc /= 65535 then
+                if cond(0) = '1' and beacons_acc /= 65535 then     -- beacons (T1S) / frame starts (CAN)
                     beacons_acc <= beacons_acc + 1;
                 end if;
             end if;
@@ -202,10 +268,10 @@ begin
                 crc_errs   <= (others => '0');
                 proto_errs <= (others => '0');
             else
-                if ev_crc_err = '1' and crc_errs /= 65535 then
+                if cond(8) = '1' and crc_errs /= 65535 then
                     crc_errs <= crc_errs + 1;
                 end if;
-                if (ev_proto_err = '1' or ev_runt = '1') and proto_errs /= 65535 then
+                if cond(9) = '1' and proto_errs /= 65535 then
                     proto_errs <= proto_errs + 1;
                 end if;
             end if;
@@ -217,7 +283,7 @@ begin
             end if;
 
             -- SQI+: last transmission, and the worst of the last second
-            if sqi_valid = '1' then
+            if sqi_valid = '1' and mode_can = '0' then
                 sqi_last <= sqi;
                 if sqi < sqi_min_acc then
                     sqi_min_acc <= sqi;
@@ -251,11 +317,12 @@ begin
         port map (clk => clk, value => disp_val, dp => disp_dp, seg => seg, dp_o => dp, an => an);
 
     -- ---- OLED status screen (Pmod JB) -------------------------------------------
-    oled_ev <= ev_hb & any_err & trig_hit & cond(11) & cond(9 downto 0);
+    -- slot 13: heartbeat runs (T1S) / frames with an extended identifier (CAN)
+    oled_ev <= slot13 & any_err & trig_hit & cond(11) & cond(9 downto 0);
 
     u_oled : entity work.oled_status
         generic map (CLKS_PER_MS => OLED_CLKS_PER_MS, SPI_DIV => OLED_SPI_DIV)
-        port map (clk => clk, sec_tick => sec_tick, sw => sw, plca_synced => plca_synced,
+        port map (clk => clk, sec_tick => sec_tick, sw => sw, plca_synced => plca_synced, mode_can => mode_can,
                   events => oled_ev, sqi_last => sqi_last, sqi_min => sqi_min_1s, frame => open,
                   cs_n => jb1_cs, mosi => jb2_mosi, sck => jb4_sck, dc => jb7_dc,
                   res_n => jb8_res, vccen => jb9_vccen, pmoden => jb10_pmoden);

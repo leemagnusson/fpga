@@ -28,7 +28,7 @@ dump() {    # $1 = testbench name
     esac
 }
 rtl="rtl/t1s_pkg.vhd rtl/oversample_in.vhd rtl/edge_time.vhd rtl/sqi_calc.vhd rtl/clk_gen.vhd rtl/t1s_sqi.vhd rtl/dme_rx.vhd rtl/t1s_pcs_rx.vhd rtl/plca_track.vhd rtl/pulse_stretch.vhd \
-     rtl/seg7.vhd rtl/t1s_monitor.vhd rtl/oled_font_pkg.vhd rtl/bcd_rate.vhd rtl/trig_screen.vhd \
+     rtl/seg7.vhd rtl/t1s_monitor.vhd rtl/proto_detect.vhd rtl/canfd_rx.vhd rtl/oled_font_pkg.vhd rtl/bcd_rate.vhd rtl/trig_screen.vhd \
      rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/top.vhd"
 ghdl -a --std=08 --workdir="$work" --work=unisim ../ci/unisim_stub.vhd   # vendor primitive stand-ins
 # shellcheck disable=SC2086

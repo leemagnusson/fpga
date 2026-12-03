@@ -1,0 +1,579 @@
+-- Passive CAN / CAN FD frame decoder for the trigger monitor.
+--
+-- Listens to a receive-only bus signal (rxd, dominant = '0') and reports
+-- what it sees as one-clock event pulses. It never drives the bus and never
+-- acknowledges. Handles classic CAN and ISO CAN FD (ISO 11898-1:2015), base
+-- and extended identifiers, with and without bit-rate switching.
+--
+-- Bit timing. Time is counted in half clocks (5 ns at 100 MHz) so that a
+-- 125 ns data-phase bit (8 Mbit/s) is a whole number, 25. The counter "ph"
+-- is the position inside the current bit; it advances 2 per clock.
+--
+--   * the first recessive-to-dominant edge on an idle bus is the start of
+--     frame and restarts the bit (hard synchronisation)
+--   * inside a frame every recessive-to-dominant edge restarts the bit too,
+--     provided the last sampled bit was recessive (the rule a CAN controller
+--     uses to pick its synchronisation edges). A real controller limits the
+--     correction to its jump width; a monitor has no reason to
+--   * the bit is sampled when ph reaches the sample point. Both sample points
+--     are the monitor's own and need not match the bus configuration:
+--       - nominal, early (65 %): the BRS bit is cut short at the transmitter's
+--         sample point, so it has to be read before that
+--       - data phase, late (84 %): the tap receivers switch near 0.1 V, far
+--         below a CAN transceiver's 0.7 V, so they see the bus let go of a
+--         dominant bit 40 to 80 ns late and a lone recessive bit shrinks to
+--         the last third of its 125 ns. Dominant edges are driven and on time
+--   * a recessive BRS bit is shorter than a nominal bit: the transmitter
+--     switches rate at its own sample point. Its length is not known up
+--     front, so it is measured: the ESI bit after it is normally dominant and
+--     its edge both ends the BRS bit and is timed (brs_len). The last
+--     measurement covers the rare frame with a recessive ESI
+--   * the CRC delimiter switches back; its length follows from the same
+--     measurement (data bit + nominal bit - BRS bit)
+--
+-- Frame layout (bits as sent, before stuffing):
+--
+--   classic   SOF ID11 RTR IDE [ID18 RTR r1] r0   DLC4 data CRC15 del ACK del EOF7
+--   CAN FD    SOF ID11 RRS IDE [ID18 RRS]   FDF res BRS ESI DLC4 data
+--             stuff-count4 CRC17/21 del ACK del EOF7
+--
+-- Stuffing: after five equal bits the transmitter inserts one opposite bit,
+-- from SOF to the end of the CRC (classic) or of the data field (FD). In an
+-- FD frame the CRC field has fixed stuff bits instead: one before the stuff
+-- count and one after every four bits from there, each the inverse of the bit
+-- before it. Six equal bits in the stuffed part are a stuff error, which is
+-- also what an error flag looks like.
+--
+-- CRC: CRC15 over the destuffed bits (classic); CRC17 (up to 16 data octets)
+-- or CRC21 over the bits including dynamic stuff bits, the stuff count and its
+-- parity, but not the fixed stuff bits, starting from 1000..0 (FD). All three
+-- run from SOF because the frame type is not known until later. The received
+-- CRC is shifted in as well, so a good frame leaves the register at zero.
+--
+-- After any error, an overload flag, or reset, the decoder waits for 11
+-- recessive bit times (error delimiter + intermission) before it accepts a
+-- start of frame.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity canfd_rx is
+    generic (
+        NBT : positive := 200;   -- nominal bit time in half clocks: 1 Mbit/s
+        NSP : positive := 130;   -- nominal sample point: 65 % (see above)
+        DBT : positive := 25;    -- data-phase bit time: 8 Mbit/s
+        DSP : positive := 21;    -- data-phase sample point: 84 % (see above)
+        BRS_INIT : positive := 190  -- BRS bit length until one is measured. Long on purpose: an edge that
+                                -- comes sooner is simply taken, one that comes later is a misread
+    );
+    port (
+        clk          : in  std_logic;
+        en           : in  std_logic;              -- '0': hold in the "wait for idle" state, no events
+        rxd          : in  std_logic;              -- bus level, dominant = '0' (asynchronous)
+        -- events, one clock each
+        ev_sof       : out std_logic := '0';       -- start of frame confirmed (at the SOF sample point)
+        ev_arb       : out std_logic := '0';       -- identifier complete (id, ide valid)
+        ev_fdf       : out std_logic := '0';       -- it is a CAN FD frame
+        ev_brs       : out std_logic := '0';       -- bit-rate switch: the fast phase starts here
+        ev_esi       : out std_logic := '0';       -- ESI recessive: the transmitter is error passive
+        ev_ack       : out std_logic := '0';       -- ACK slot dominant
+        ev_nak       : out std_logic := '0';       -- ACK slot recessive: nobody acknowledged
+        ev_ok        : out std_logic := '0';       -- frame complete: CRC good, acknowledged, EOF intact
+        ev_ovl       : out std_logic := '0';       -- overload flag (dominant in the last EOF bit or the intermission)
+        ev_crc_err   : out std_logic := '0';       -- CRC or stuff-count mismatch
+        ev_stuff_err : out std_logic := '0';       -- six equal bits: stuff error or an error flag
+        ev_form_err  : out std_logic := '0';       -- a fixed-form bit is wrong (delimiters, EOF, fixed stuff bits)
+        -- status
+        busy         : out std_logic := '0';       -- level: inside a frame
+        data_phase   : out std_logic := '0';       -- level: data-phase bit rate in use
+        id           : out std_logic_vector(28 downto 0) := (others => '0');  -- base ID in 28..18
+        ide          : out std_logic := '0';
+        fdf          : out std_logic := '0';
+        brs          : out std_logic := '0';
+        dlc          : out std_logic_vector(3 downto 0) := (others => '0')
+    );
+end entity canfd_rx;
+
+architecture rtl of canfd_rx is
+    constant SYNC_PH : natural := 2;     -- the edge is seen one clock after it happened
+
+    type t_st is (ST_INTEG, ST_IDLE, ST_SOF, ST_ID, ST_RTR, ST_IDE, ST_IDX, ST_RTRX, ST_FDF, ST_R0,
+                  ST_RES, ST_BRS, ST_ESI, ST_DLC, ST_DATA, ST_CRC, ST_SCNT, ST_FCRC,
+                  ST_CDEL, ST_ACK, ST_ADEL, ST_EOF, ST_IFS);
+    signal state : t_st := ST_INTEG;
+
+    -- input: two-stage synchroniser, then a two-sample agreement filter (drops glitches under 20 ns)
+    signal s0, s1, f, f_d : std_logic := '1';
+
+    -- bit timing
+    signal ph       : unsigned(8 downto 0) := (others => '0');
+    signal sampled  : std_logic := '0';
+    signal smp_r    : std_logic := '0';       -- a bit was sampled in the previous clock ...
+    signal b_r      : std_logic := '1';       -- ... and this is its value
+    signal fast     : std_logic := '0';
+    signal brs_wait : std_logic := '0';       -- in the tail of a recessive BRS bit, still at the nominal rate
+    signal brs_meas : std_logic := '0';       -- the edge that ends the BRS bit has not been seen yet
+    signal brs_len  : unsigned(8 downto 0) := to_unsigned(BRS_INIT, 9);
+    signal last_smp : std_logic := '1';
+
+    -- stuffing
+    signal stuff_dyn    : std_logic := '0';   -- dynamic stuffing applies to the next bit
+    signal expect_stuff : std_logic := '0';   -- the next bit is a stuff bit
+    signal run          : unsigned(2 downto 0) := (others => '0');
+    signal last_b       : std_logic := '1';
+    signal stuff_cnt    : unsigned(2 downto 0) := (others => '0');
+    signal fsb_next     : std_logic := '0';   -- the next bit is a fixed stuff bit
+    signal grp          : unsigned(1 downto 0) := (others => '0');
+
+    -- frame fields
+    signal cnt      : unsigned(9 downto 0) := (others => '0');
+    signal id_r     : std_logic_vector(28 downto 0) := (others => '0');
+    signal rtr_r, ide_r, fdf_r, brs_r : std_logic := '0';
+    signal dlc_r    : std_logic_vector(3 downto 0) := (others => '0');
+    signal sc_r     : std_logic_vector(3 downto 0) := (others => '0');
+    signal long_crc : std_logic := '0';       -- CRC21 (more than 16 data octets)
+    signal crc_ok   : std_logic := '0';
+    signal acked    : std_logic := '0';
+    signal ack2     : std_logic := '0';
+    signal rec_cnt  : unsigned(3 downto 0) := (others => '0');
+
+    signal c15 : std_logic_vector(14 downto 0) := (others => '0');
+    signal c17 : std_logic_vector(16 downto 0) := (others => '0');
+    signal c21 : std_logic_vector(20 downto 0) := (others => '0');
+    constant POLY15 : std_logic_vector(14 downto 0) := "100" & x"599";        -- 0x4599
+    constant POLY17 : std_logic_vector(16 downto 0) := '1' & x"685B";         -- 0x3685B without x^17
+    constant POLY21 : std_logic_vector(20 downto 0) := '1' & x"02899";        -- 0x302899 without x^21
+
+    function crc_step(c : std_logic_vector; b : std_logic; poly : std_logic_vector) return std_logic_vector is
+        variable r : std_logic_vector(c'length - 1 downto 0);
+    begin
+        r := c(c'high - 1 downto c'low) & '0';
+        if (c(c'high) xor b) = '1' then
+            r := r xor poly;
+        end if;
+        return r;
+    end function;
+
+    -- data octets for a DLC
+    function fd_len(d : std_logic_vector(3 downto 0)) return natural is
+    begin
+        case d is
+            when x"9" => return 12;
+            when x"A" => return 16;
+            when x"B" => return 20;
+            when x"C" => return 24;
+            when x"D" => return 32;
+            when x"E" => return 48;
+            when x"F" => return 64;
+            when others => return to_integer(unsigned(d));
+        end case;
+    end function;
+begin
+    assert DSP + 4 <= DBT and NSP + 4 <= NBT and BRS_INIT > NSP + 4 and BRS_INIT <= NBT
+        report "canfd_rx: the sample point must leave at least two clocks to the end of the bit" severity failure;
+
+    busy       <= '0' when state = ST_INTEG or state = ST_IDLE else '1';
+    data_phase <= fast;
+    id  <= id_r;
+    ide <= ide_r;
+    fdf <= fdf_r;
+    brs <= brs_r;
+    dlc <= dlc_r;
+
+    process (clk)
+        variable p        : natural range 0 to 511;
+        variable bt, sp   : natural range 0 to 511;
+        variable fall     : std_logic;
+        variable len      : natural range 0 to 1023;
+        variable smp      : boolean;
+        variable b        : std_logic;
+        variable step     : boolean;                       -- hand this bit to the frame parser
+        variable n15      : std_logic_vector(14 downto 0);
+        variable n17      : std_logic_vector(16 downto 0);
+        variable n21      : std_logic_vector(20 downto 0);
+        variable d        : std_logic_vector(3 downto 0);
+        variable nbytes   : natural range 0 to 64;
+        variable g        : unsigned(2 downto 0);
+        variable sc       : std_logic_vector(3 downto 0);
+        variable to_crc   : boolean;                       -- the data field (or the DLC, if empty) just ended
+        variable err      : boolean;
+
+        procedure fail is
+        begin
+            err := true;
+        end procedure;
+    begin
+        if rising_edge(clk) then
+            ev_sof <= '0'; ev_arb <= '0'; ev_fdf <= '0'; ev_brs <= '0'; ev_esi <= '0';
+            ev_ack <= '0'; ev_nak <= '0'; ev_ok <= '0'; ev_ovl <= '0';
+            ev_crc_err <= '0'; ev_stuff_err <= '0'; ev_form_err <= '0';
+
+            s0 <= rxd; s1 <= s0;
+            if s1 = s0 then f <= s1; end if;
+            f_d  <= f;
+            fall := f_d and not f;
+
+            -- ---- bit timing ----------------------------------------------------
+            if fast = '1' then bt := DBT; sp := DSP; else bt := NBT; sp := NSP; end if;
+            if brs_wait = '1' then bt := to_integer(brs_len); end if;
+            p := to_integer(ph) + 2;
+            if fall = '1' and (state = ST_IDLE or state = ST_INTEG or last_smp = '1') then
+                -- the edge that ends a recessive BRS bit: note how long the bit was. ph is the
+                -- time from the start of the bit to the edge (which is seen one clock late)
+                if brs_meas = '1' then
+                    if brs_wait = '1' then len := to_integer(ph); else len := to_integer(brs_len) + to_integer(ph); end if;
+                    if len > NSP + 4 and len <= NBT then
+                        brs_len <= to_unsigned(len, brs_len'length);
+                    end if;
+                end if;
+                p := SYNC_PH;
+                sampled <= '0';
+                if brs_wait = '1' then fast <= '1'; end if;
+                brs_wait <= '0';
+            elsif p >= bt then
+                p := p - bt;
+                sampled <= '0';
+                if brs_wait = '1' then fast <= '1'; end if;
+                brs_wait <= '0';
+            end if;
+            if fall = '1' or (smp_r = '1' and state /= ST_BRS) then
+                brs_meas <= '0';
+            end if;
+            -- the sample is registered here and decoded in the next clock, which keeps the bit
+            -- counter and the frame logic out of each other's timing paths
+            smp_r <= '0';
+            if sampled = '0' and p >= sp and fall = '0' then
+                smp_r    <= '1';
+                b_r      <= f;
+                sampled  <= '1';
+                last_smp <= f;
+            end if;
+            smp := smp_r = '1';
+            b   := b_r;
+
+            -- ---- start of frame --------------------------------------------------
+            if fall = '1' and state = ST_IDLE then
+                state        <= ST_SOF;
+                run          <= (others => '0');
+                last_b       <= '1';
+                stuff_dyn    <= '1';
+                expect_stuff <= '0';
+                stuff_cnt    <= (others => '0');
+                fsb_next     <= '0';
+                c15 <= (others => '0');
+                c17 <= (16 => '1', others => '0');
+                c21 <= (20 => '1', others => '0');
+                crc_ok <= '0'; acked <= '0'; ack2 <= '0';
+            end if;
+
+            -- ---- one received bit ------------------------------------------------
+            err := false;
+            if smp and state = ST_INTEG then
+                -- bus integration: 11 recessive bits in a row
+                if b = '0' then
+                    rec_cnt <= (others => '0');
+                elsif rec_cnt = 10 then
+                    state <= ST_IDLE;
+                else
+                    rec_cnt <= rec_cnt + 1;
+                end if;
+
+            elsif smp and state /= ST_IDLE then
+                step := true;
+                n15 := c15; n17 := c17; n21 := c21;
+
+                if expect_stuff = '1' then
+                    -- a dynamic stuff bit: must differ, is dropped, but counts for the FD CRCs
+                    step := false;
+                    expect_stuff <= '0';
+                    if b = last_b then
+                        ev_stuff_err <= '1';
+                        fail;
+                    else
+                        run       <= to_unsigned(1, 3);
+                        last_b    <= b;
+                        stuff_cnt <= stuff_cnt + 1;
+                        n17 := crc_step(c17, b, POLY17);
+                        n21 := crc_step(c21, b, POLY21);
+                    end if;
+                elsif stuff_dyn = '1' then
+                    if b = last_b then
+                        run <= run + 1;
+                        if run = 4 then expect_stuff <= '1'; end if;
+                    else
+                        run <= to_unsigned(1, 3);
+                    end if;
+                    last_b <= b;
+                    n15 := crc_step(c15, b, POLY15);
+                    n17 := crc_step(c17, b, POLY17);
+                    n21 := crc_step(c21, b, POLY21);
+                elsif state = ST_SCNT or state = ST_FCRC then
+                    if fsb_next = '1' then
+                        -- fixed stuff bit: the inverse of the bit before it, not part of the CRC
+                        step := false;
+                        fsb_next <= '0';
+                        grp <= (others => '0');
+                        if b = last_b then
+                            ev_form_err <= '1';
+                            fail;
+                        end if;
+                    else
+                        grp <= grp + 1;
+                        if grp = 3 then fsb_next <= '1'; end if;
+                        n17 := crc_step(c17, b, POLY17);
+                        n21 := crc_step(c21, b, POLY21);
+                    end if;
+                    last_b <= b;
+                end if;
+                c15 <= n15; c17 <= n17; c21 <= n21;
+
+                if step and not err then
+                    to_crc := false;
+                    case state is
+                        when ST_SOF =>
+                            if b = '1' then
+                                state <= ST_IDLE;           -- a glitch, not a start of frame
+                                stuff_dyn <= '0';
+                            else
+                                ev_sof <= '1';
+                                state  <= ST_ID;
+                                cnt    <= to_unsigned(10, cnt'length);
+                                id_r   <= (others => '0');
+                            end if;
+
+                        when ST_ID =>
+                            id_r(18 + to_integer(cnt(3 downto 0))) <= b;
+                            if cnt = 0 then state <= ST_RTR; else cnt <= cnt - 1; end if;
+
+                        when ST_RTR =>                      -- RTR (classic), RRS (FD) or SRR (extended)
+                            rtr_r <= b;
+                            state <= ST_IDE;
+
+                        when ST_IDE =>
+                            ide_r <= b;
+                            if b = '1' then
+                                state <= ST_IDX;
+                                cnt   <= to_unsigned(17, cnt'length);
+                            else
+                                state <= ST_FDF;
+                            end if;
+
+                        when ST_IDX =>
+                            id_r(to_integer(cnt(4 downto 0))) <= b;
+                            if cnt = 0 then state <= ST_RTRX; else cnt <= cnt - 1; end if;
+
+                        when ST_RTRX =>
+                            rtr_r <= b;
+                            state <= ST_FDF;
+
+                        when ST_FDF =>                      -- FDF, called r0 (base) or r1 (extended) in classic CAN
+                            fdf_r  <= b;
+                            brs_r  <= '0';
+                            ev_arb <= '1';
+                            cnt    <= to_unsigned(3, cnt'length);
+                            if b = '1' then
+                                ev_fdf <= '1';
+                                state  <= ST_RES;
+                            elsif ide_r = '1' then
+                                state <= ST_R0;
+                            else
+                                state <= ST_DLC;
+                            end if;
+
+                        when ST_R0 =>
+                            state <= ST_DLC;
+
+                        when ST_RES =>                      -- recessive here is not CAN FD (CAN XL): give up on the frame
+                            if b = '1' then
+                                ev_form_err <= '1';
+                                fail;
+                            else
+                                state <= ST_BRS;
+                            end if;
+
+                        when ST_BRS =>
+                            brs_r <= b;
+                            if b = '1' then
+                                ev_brs   <= '1';
+                                brs_wait <= '1';            -- the fast phase starts where this bit ends
+                                brs_meas <= '1';
+                            end if;
+                            state <= ST_ESI;
+
+                        when ST_ESI =>
+                            if b = '1' then ev_esi <= '1'; end if;
+                            state <= ST_DLC;
+
+                        when ST_DLC =>
+                            d := dlc_r(2 downto 0) & b;
+                            dlc_r <= d;
+                            if cnt = 0 then
+                                if fdf_r = '1' then
+                                    nbytes := fd_len(d);
+                                elsif rtr_r = '1' then
+                                    nbytes := 0;
+                                elsif d(3) = '1' then
+                                    nbytes := 8;
+                                else
+                                    nbytes := to_integer(unsigned(d));
+                                end if;
+                                if nbytes > 16 then long_crc <= '1'; else long_crc <= '0'; end if;
+                                if nbytes = 0 then
+                                    to_crc := true;
+                                else
+                                    state <= ST_DATA;
+                                    cnt   <= to_unsigned(nbytes * 8 - 1, cnt'length);
+                                end if;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when ST_DATA =>
+                            if cnt = 0 then to_crc := true; else cnt <= cnt - 1; end if;
+
+                        when ST_CRC =>
+                            if cnt = 0 then
+                                stuff_dyn <= '0';           -- a stuff bit still owed after the last CRC bit is taken above
+                                state     <= ST_CDEL;
+                                if n15 = (n15'range => '0') then
+                                    crc_ok <= '1';
+                                else
+                                    ev_crc_err <= '1';
+                                end if;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when ST_SCNT =>                     -- three gray-coded bits and a parity bit
+                            sc := sc_r(2 downto 0) & b;
+                            sc_r <= sc;
+                            if cnt = 0 then
+                                state <= ST_FCRC;
+                                if long_crc = '1' then
+                                    cnt <= to_unsigned(20, cnt'length);
+                                else
+                                    cnt <= to_unsigned(16, cnt'length);
+                                end if;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when ST_FCRC =>
+                            if cnt = 0 then
+                                state <= ST_CDEL;
+                                g := stuff_cnt xor ('0' & stuff_cnt(2 downto 1));
+                                if ((long_crc = '1' and n21 = (n21'range => '0')) or
+                                    (long_crc = '0' and n17 = (n17'range => '0')))
+                                   and sc_r = std_logic_vector(g) & (g(2) xor g(1) xor g(0)) then
+                                    crc_ok <= '1';
+                                else
+                                    ev_crc_err <= '1';
+                                end if;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when ST_CDEL =>
+                            if fast = '1' then
+                                fast <= '0';
+                                -- the delimiter is DBT + NBT - brs_len long; carry on at the nominal
+                                -- rate from the matching position (+2: one clock after the sample)
+                                p := DSP + 2 + to_integer(brs_len) - DBT;
+                            end if;
+                            if b = '0' then
+                                ev_form_err <= '1';
+                                fail;
+                            else
+                                state <= ST_ACK;
+                            end if;
+
+                        when ST_ACK =>
+                            if b = '0' then
+                                acked  <= '1';
+                                ev_ack <= '1';
+                            else
+                                ev_nak <= '1';
+                            end if;
+                            state <= ST_ADEL;
+
+                        when ST_ADEL =>
+                            if b = '1' then
+                                state <= ST_EOF;
+                                cnt   <= to_unsigned(6, cnt'length);
+                            elsif fdf_r = '1' and acked = '1' and ack2 = '0' then
+                                ack2 <= '1';                -- CAN FD allows the ACK to be two bits long
+                            else
+                                ev_form_err <= '1';
+                                fail;
+                            end if;
+
+                        when ST_EOF =>
+                            if cnt = 0 then
+                                -- the last EOF bit: a receiver already counts the frame as good, and
+                                -- dominant here is an overload flag, not an error
+                                if crc_ok = '1' and acked = '1' then
+                                    ev_ok <= '1';
+                                end if;
+                                if b = '0' then
+                                    ev_ovl <= '1';
+                                    fail;
+                                else
+                                    state <= ST_IFS;
+                                    cnt   <= to_unsigned(1, cnt'length);
+                                end if;
+                            elsif b = '0' then
+                                ev_form_err <= '1';
+                                fail;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when ST_IFS =>                      -- two bits; a dominant third one is the next SOF
+                            if b = '0' then
+                                ev_ovl <= '1';
+                                fail;
+                            elsif cnt = 0 then
+                                state <= ST_IDLE;
+                            else
+                                cnt <= cnt - 1;
+                            end if;
+
+                        when others => null;
+                    end case;
+
+                    if to_crc then
+                        if fdf_r = '1' then
+                            -- FD: no dynamic stuff bit after the data field, the first fixed one takes its place
+                            stuff_dyn    <= '0';
+                            expect_stuff <= '0';
+                            fsb_next     <= '1';
+                            state        <= ST_SCNT;
+                            cnt          <= to_unsigned(3, cnt'length);
+                        else
+                            state <= ST_CRC;
+                            cnt   <= to_unsigned(14, cnt'length);
+                        end if;
+                    end if;
+                end if;
+            end if;
+
+            if err or en = '0' then
+                state        <= ST_INTEG;
+                rec_cnt      <= (others => '0');
+                fast         <= '0';
+                brs_wait     <= '0';
+                brs_meas     <= '0';
+                stuff_dyn    <= '0';
+                expect_stuff <= '0';
+                fsb_next     <= '0';
+            end if;
+            if en = '0' then
+                ev_sof <= '0'; ev_arb <= '0'; ev_fdf <= '0'; ev_brs <= '0'; ev_esi <= '0';
+                ev_ack <= '0'; ev_nak <= '0'; ev_ok <= '0'; ev_ovl <= '0';
+                ev_crc_err <= '0'; ev_stuff_err <= '0'; ev_form_err <= '0';
+            end if;
+
+            ph <= to_unsigned(p, ph'length);
+        end if;
+    end process;
+end architecture rtl;
