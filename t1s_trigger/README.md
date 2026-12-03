@@ -81,15 +81,16 @@ about 0.1 µs after the boundary on the wire, the time it takes to see that
 the line has gone silent.
 
 Seven-segment display: BTNU/BTND cycle the mode, the lit decimal point shows
-which (rightmost = mode 0). BTNC clears the error counters.
+which (rightmost = mode 0). BTNC clears the error counters. Numbers are
+decimal with leading zeros blank, and stop at 9999.
 
-| Mode | Shows (hex)                         |
+| Mode | Shows (decimal)                     |
 |------|-------------------------------------|
 | 0    | good packets per second             |
 | 1    | beacons per second                  |
 | 2    | CRC errors since reset              |
 | 3    | protocol errors + runts since reset |
-| 4    | SQI+ (0..1F): left = worst transmission of the last second, right = last transmission |
+| 4    | SQI+ (0..31): left two digits = worst transmission of the last second, right two = last transmission |
 | 5    | jitter statistic of the last transmission, S·256/N (see below)   |
 
 ## OLED status screen (Pmod OLEDrgb on JB)
@@ -167,7 +168,8 @@ window, and visible on the seven-segment display (modes 4 and 5).
   A generic `SQI_FLOOR2_X256` (σ_floor² × 256) subtracts the receivers' own
   jitter once it has been measured against a PHY on a clean signal. The
   divider that produces S·256/N for mode 5 is for that calibration: on a
-  clean line it reads about 0x55 (1/3 × 256); the floor is (value − 0x55)/4.
+  clean line it reads about 85 (1/3 × 256); the floor is (value − 85)/4.
+  The display stops at 9999, which is an rms jitter of about 3 ns.
 - `sim/tb_sqi.vhd`: a jittered DME transmitter checks the scale: σ = 0, 0.5,
   1, 2, 3, 4 ns give 31, 28, 24, 15, 7, 0, and a 4 ns receiver skew changes
   nothing. Transmissions shorter than 64 intervals are ignored.
@@ -232,7 +234,7 @@ polarity each transmission starts with, and exercises beacons, transmit-opportun
 good/bad FCS, ESDERR, ESDJAB, bursts, runts, invalid symbols, truncated
 transmissions, DME violations, heartbeat and the switch gating and pulse
 widths. `sim/tb_oled.vhd` checks the OLED power-up sequence and the rendered
-frame. Both are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
+frame, `sim/tb_seg7.vhd` the decimal seven-segment digits. All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
 
 ### Waveforms
 
