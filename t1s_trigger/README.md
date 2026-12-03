@@ -131,6 +131,69 @@ text comes from `rtl/trig_screen.vhd` (5 x 7 font in `rtl/oled_font_pkg.vhd`,
 generated from ASCII art by `tools/gen_font.py`), the counts from
 `rtl/bcd_rate.vhd`.
 
+## VGA status screen
+
+The board's VGA connector shows the same 14 per-second counters as the OLED,
+with the same names and the same white/grey for switch on/off, and below them
+four graphs that scroll from right to left. It works on both buses; the
+header, the names and the fourth graph follow the autodetect.
+
+| Graph | Shows | Scale |
+|-------|-------|-------|
+| GOOD FRAMES/S | good frames (what SW4 triggers on) | picked to fit, in 1-2-5 steps; `TOP=` is the value at the top |
+| ERRORS/S | any error (what TRIG3 shows) | picked to fit |
+| BUS LOAD | share of the time the bus is busy | 0 to 100 % |
+| WORST SQI+ (T1S) | worst SQI+ in the column's time; nothing when no transmission | 0 to 31 |
+| FRAME STARTS/S (CAN) | frame starts, on the scale of the first graph, so the gap to it is the frames that failed | as the first graph |
+
+**Scroll speed.** BTNR makes the graphs scroll faster, BTNL slower. Scrolling
+is locked to the video frames: a new column every 1, 2, 3, 6, 12, 30 or 60
+frames. At the fastest setting (the power-up default) the graphs move one
+pixel per frame, 60 pixels a second, which is as smooth as the monitor can
+show; the slower ones step every N frames, never unevenly. Rates stay in
+events per second at every speed. Changing the speed clears the graphs,
+because the old columns would be on another time scale.
+
+| Frames per column | Columns per second | History on 1920 pixels | Vertical marks every |
+|---|---|---|---|
+| 1 | 60 | 32 s | 1 s |
+| 2 | 30 | 64 s | 2 s |
+| 3 | 20 | 96 s | 5 s |
+| 6 | 10 | 3 min | 5 s |
+| 12 | 5 | 6 min | 10 s |
+| 30 | 2 | 16 min | 1 min |
+| 60 | 1 | 32 min | 1 min |
+
+(At 60 frames per second; in the 30 Hz mode every time doubles.) The title of
+the first graph says what the marks are (`1 S PER MARK`). At the fast
+settings a column is only 1/60 s, so a low rate shows as separate spikes: one
+event in a column reads as 60 per second.
+
+The video mode is fixed at build time (`G_VMODE` on `top`, table in
+`rtl/vga_pkg.vhd`); `VMODE=n ./go.sh` builds another one:
+
+| VMODE | Mode | Pixel clock | Notes |
+|-------|------|-------------|-------|
+| 0 | 640 x 480, 60 Hz | 25 MHz | works everywhere, coarse |
+| 1 | 1280 x 720, 60 Hz | 74.25 MHz | |
+| 2 | 1920 x 1080, 60 Hz | 148.5 MHz | default |
+| 3 | 1920 x 2160, 30 Hz | 148.5 MHz | not a standard mode: 1080p timing with twice the lines, to fill half of a 4K monitor showing two inputs side by side. An adapter or monitor may refuse it |
+| 4 | 1280 x 1024, 60 Hz | 108 MHz | |
+
+VGA cannot carry 1920 x 2160 at 60 Hz: that needs a pixel clock near 300 MHz,
+beyond the board's resistor DAC and beyond VGA-to-HDMI adapters, which stop at
+1080p. A monitor given 1080p for a 1920 x 2160 half either stretches it to
+twice the height or shows it as a band; both are sharp, because the width
+matches pixel for pixel.
+
+`rtl/vga_status.vhd` has no frame buffer. Text comes from a ROM of character
+cells that says, per cell, which fixed character or which digit of which live
+value to show; the graphs are one memory word per column, drawn by comparing
+the stored count with a threshold that steps down line by line. Counting runs
+on the 100 MHz clock; the pixel clock (a second MMCM, `rtl/vga_clk.vhd`) ends
+a column in the vertical blanking and picks the counts up through holding
+registers, so a frame is never drawn with a half-updated picture.
+
 ## Trigger timing
 
 Events are recognised when the symbol that defines them is complete, so the
@@ -324,7 +387,12 @@ polarity each transmission starts with, and exercises beacons, transmit-opportun
 good/bad FCS, ESDERR, ESDJAB, bursts, runts, invalid symbols, truncated
 transmissions, DME violations, heartbeat and the switch gating and pulse
 widths. `sim/tb_oled.vhd` checks the OLED power-up sequence and the rendered
-frame, `sim/tb_seg7.vhd` the decimal seven-segment digits. All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
+frame, `sim/tb_seg7.vhd` the decimal seven-segment digits. `sim/tb_vga.vhd`
+follows one VGA frame pixel by pixel (sync timing, text colours, each graph
+drawn) and writes it to `sim/vga_frame.ppm`; `-gMODE=n` and `-gCAN=true`
+render the other modes and the CAN screen, `-gREAL_FRAMES=n` checks the
+once-per-frame column timing (the other runs take a column per line to fill
+the graphs quickly). All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
 
 `sim/tb_canfd.vhd` (run with `sim/run_canfd.sh`, also in `ci/check.sh`) puts
 two CTU CAN FD controllers from `third_party/CTU-CAN-FD` on a simulated bus,

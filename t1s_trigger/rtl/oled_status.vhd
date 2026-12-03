@@ -21,6 +21,7 @@ entity oled_status is
         sqi_last    : in  unsigned(4 downto 0) := (others => '0');
         sqi_min     : in  unsigned(4 downto 0) := (others => '0');
         frame       : out std_logic;
+        rates_o     : out t_rates(0 to N_RATES - 1);               -- the per-second counts, for other displays
         -- Pmod OLEDrgb
         cs_n, mosi, sck, dc, res_n, vccen, pmoden : out std_logic
     );
@@ -32,6 +33,8 @@ architecture rtl of oled_status is
     signal px_y   : unsigned(5 downto 0);
     signal px_rgb : std_logic_vector(15 downto 0);
 begin
+    rates_o <= rates;
+
     g_rate : for i in 0 to N_RATES - 1 generate
         u_r : entity work.bcd_rate generic map (DIGITS => 5)
             port map (clk => clk, pulse => events(i), tick => sec_tick, bcd => rates(i));

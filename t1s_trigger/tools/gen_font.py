@@ -47,8 +47,10 @@ GLYPHS = {
  ':': "..... ..#.. ..#.. ..... ..#.. ..#.. .....",
  '.': "..... ..... ..... ..... ..... .##.. .##..",
  '*': "..... #.#.# .###. ##### .###. #.#.# .....",
+ '+': "..... ..#.. ..#.. ##### ..#.. ..#.. .....",
+ '%': "##..# ##.#. ...#. ..#.. .#... .#.## #..##",
 }
-ORDER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ =-/:.*"
+ORDER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ =-/:.*+%"
 assert set(ORDER) == set(GLYPHS) and len(ORDER) == len(set(ORDER))
 rows = {c: GLYPHS[c].split() for c in ORDER}
 for c, r in rows.items():

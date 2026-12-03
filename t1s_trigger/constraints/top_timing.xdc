@@ -12,5 +12,10 @@ set_false_path -to   [get_ports {jb*}]
 # 250 MHz oversampling clocks from the MMCM in clk_gen. Everything that crosses
 # between them and the 100 MHz clock goes through the toggle/holding-register
 # handshake in sqi_calc, so the domains are declared asynchronous.
+#
+# The VGA pixel clock comes from a second MMCM (vga_clk). The values that cross
+# into it are parked in holding registers first (see vga_status).
 set_clock_groups -asynchronous -group [get_clocks clk_100m] \
-    -group [get_clocks -of_objects [get_pins -hierarchical -filter {NAME =~ *u_clk/*u_mmcm/CLKOUT*}]]
+    -group [get_clocks -of_objects [get_pins -hierarchical -filter {NAME =~ *u_clk/*u_mmcm/CLKOUT*}]] \
+    -group [get_clocks -of_objects [get_pins -hierarchical -filter {NAME =~ *u_vclk/*u_mmcm/CLKOUT*}]]
+set_false_path -to [get_ports {vga_r[*] vga_g[*] vga_b[*] vga_hs vga_vs}]

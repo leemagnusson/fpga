@@ -7,7 +7,12 @@ set_part $device
 source top_rtl_list.tcl
 
 read_xdc ./constraints/${design_name}_timing.xdc
-synth_design -top $design_name -part $device
+# VMODE in the environment picks the VGA mode (see rtl/vga_pkg.vhd); default 1080p
+if {[info exists ::env(VMODE)]} {
+    synth_design -top $design_name -part $device -generic G_VMODE=$::env(VMODE)
+} else {
+    synth_design -top $design_name -part $device
+}
 read_xdc ./constraints/${design_name}_physical.xdc
 opt_design
 place_design

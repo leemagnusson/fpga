@@ -13,7 +13,8 @@ entity top is
         OLED_CLKS_PER_MS : positive := 100_000;   -- display timing (shrunk by the simulation)
         OLED_SPI_DIV     : positive := 16;
         G_SIM            : boolean  := false;     -- behavioural clocks / samplers instead of MMCM and ISERDES
-        SQI_FLOOR2_X256  : natural  := 0          -- receiver jitter floor for the SQI+ scale, ns^2 x 256
+        SQI_FLOOR2_X256  : natural  := 0;         -- receiver jitter floor for the SQI+ scale, ns^2 x 256
+        G_VMODE          : natural  := 2          -- VGA mode (vga_pkg): 0 640x480, 1 720p, 2 1080p, 3 1920x2160@30, 4 1280x1024
     );
     port (
         clk        : in  std_logic;                      -- 100 MHz
@@ -39,7 +40,10 @@ entity top is
         jb7_dc      : out std_logic;
         jb8_res     : out std_logic;
         jb9_vccen   : out std_logic;
-        jb10_pmoden : out std_logic
+        jb10_pmoden : out std_logic;
+        -- VGA connector: status screen
+        vga_r, vga_g, vga_b : out std_logic_vector(3 downto 0);
+        vga_hs, vga_vs      : out std_logic
     );
 end entity top;
 
@@ -91,6 +95,8 @@ architecture rtl of top is
     signal crc_errs, proto_errs    : unsigned(15 downto 0) := (others => '0');
     signal mode      : unsigned(2 downto 0) := (others => '0');
     signal oled_ev   : std_logic_vector(N_RATES - 1 downto 0);
+    signal rates     : t_rates(0 to N_RATES - 1);
+    signal pclk      : std_logic;
     signal disp_val  : std_logic_vector(15 downto 0);
     signal disp_dp   : std_logic_vector(3 downto 0);
     signal disp_pair : std_logic;
@@ -329,7 +335,20 @@ begin
     u_oled : entity work.oled_status
         generic map (CLKS_PER_MS => OLED_CLKS_PER_MS, SPI_DIV => OLED_SPI_DIV)
         port map (clk => clk, sec_tick => sec_tick, sw => sw, plca_synced => plca_synced, mode_can => mode_can,
-                  events => oled_ev, sqi_last => sqi_last, sqi_min => sqi_min_1s, frame => open,
+                  events => oled_ev, sqi_last => sqi_last, sqi_min => sqi_min_1s, frame => open, rates_o => rates,
                   cs_n => jb1_cs, mosi => jb2_mosi, sck => jb4_sck, dc => jb7_dc,
                   res_n => jb8_res, vccen => jb9_vccen, pmoden => jb10_pmoden);
+
+    -- ---- VGA status screen --------------------------------------------------------
+    u_vclk : entity work.vga_clk
+        generic map (G_SIM => G_SIM, MODE => G_VMODE)
+        port map (clk_in => clk, pclk => pclk, locked => open);
+
+    u_vga : entity work.vga_status
+        generic map (MODE => G_VMODE, CLK_HZ => C_CLK_HZ)
+        port map (clk => clk, sw => sw, plca_synced => plca_synced, mode_can => mode_can,
+                  rates => rates, sqi_last => sqi_last, sqi_min => sqi_min_1s, sqi => sqi, sqi_valid => sqi_valid,
+                  ev_good => cond(4), ev_start => cond(0), ev_err => any_err, activity => activity,
+                  faster => btn_press(0), slower => btn_press(1), hold => '0',     -- BTNR, BTNL
+                  pclk => pclk, vga_r => vga_r, vga_g => vga_g, vga_b => vga_b, vga_hs => vga_hs, vga_vs => vga_vs);
 end architecture rtl;
