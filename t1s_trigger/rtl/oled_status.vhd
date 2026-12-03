@@ -16,6 +16,7 @@ entity oled_status is
         sec_tick    : in  std_logic;                              -- once per second
         sw          : in  std_logic_vector(15 downto 0);
         plca_synced : in  std_logic;
+        mode_can    : in  std_logic := '0';                        -- '1': CAN labels
         events      : in  std_logic_vector(N_RATES - 1 downto 0);  -- one-clock pulses, see trig_screen
         sqi_last    : in  unsigned(4 downto 0) := (others => '0');
         sqi_min     : in  unsigned(4 downto 0) := (others => '0');
@@ -37,7 +38,7 @@ begin
     end generate;
 
     u_screen : entity work.trig_screen
-        port map (clk => clk, sw => sw, plca_synced => plca_synced, rates => rates,
+        port map (clk => clk, sw => sw, plca_synced => plca_synced, mode_can => mode_can, rates => rates,
                   sqi_last => sqi_last, sqi_min => sqi_min,
                   px_x => px_x, px_y => px_y, px_rgb => px_rgb);
 

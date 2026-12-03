@@ -14,6 +14,10 @@ T1S bus --(tap stub)--> pmod/ (two RS-485 receivers) --> JA1, JA10 --> dme_rx --
 The decoder works from the raw line signal, not from a PHY, so it sees
 everything including beacons and commits, which a PHY's MII hides.
 
+The same hardware also works as a tap on a **CAN / CAN FD** bus. The FPGA
+tells the two buses apart by itself and switches the triggers, LEDs, counters
+and OLED over; see [CAN and CAN FD](#can-and-can-fd).
+
 ## Hardware
 
 - Basys 3 (Artix-7 XC7A35T, 100 MHz oscillator).
@@ -138,6 +142,74 @@ see directly, so events that end a transmission (ESD, heartbeat) come 100 to
 140 ns after the last edge on the wire. The delay is constant, so set the
 scope's trigger delay once.
 
+## CAN and CAN FD
+
+Wire CANH to A, CANL to B and bus ground to J3 pin 3 (GND), and leave the
+JP1 shunt off (its 100 Ω is not a CAN termination). Dominant (about +2 V)
+pulls one receiver low and recessive (0 V) leaves both high, so that
+receiver's output is the bus level a CAN controller would see. If CANH and
+CANL are swapped the other receiver carries it and the FPGA uses that one.
+
+**Autodetect** (`rtl/proto_detect.vhd`). 10BASE-T1S swings both ways with an
+edge at least every 80 ns, so the two receivers assert in turn. CAN drives one
+way only and every frame starts with a dominant stretch of a whole nominal
+bit. So: one receiver low for 500 ns means CAN on that receiver; 16
+assertions in a row that alternate between the receivers within 120 ns of
+each other mean T1S. The answer sticks until the other bus is seen; power-up
+default is T1S. The first CAN frame after a change is spent on detection (the
+decoder then waits for 11 recessive bits, as a CAN node does when it joins).
+In CAN mode LED10 blinks once every two seconds and the OLED header shows
+`CAN`.
+
+**Decoder** (`rtl/canfd_rx.vhd`). Passive: it never drives the bus and never
+acknowledges. Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
+without bit-rate switching, 1 Mbit/s nominal and 8 Mbit/s in the data phase
+(generics `NBT`, `NSP`, `DBT`, `DSP`, in 5 ns steps). It follows the
+transmitter by restarting its bit on every recessive-to-dominant edge, removes
+stuff bits, checks the fixed stuff bits and the stuff count of FD frames, and
+checks CRC15 / CRC17 / CRC21.
+
+The switches, LEDs and OLED slots keep their positions; 4, 8 and 9 keep their
+meaning:
+
+| SW   | TRIG0 fires on (CAN)                                                       | OLED |
+|------|-----------------------------------------------------------------------------|------|
+| 0    | start of frame, at the SOF sample point (0.8 µs after the edge)             | SOF  |
+| 1    | FD frame (FDF bit recessive)                                                | FDF  |
+| 2    | bit-rate switch: the BRS sample point, where the fast phase begins          | BRS  |
+| 3    | ACK slot dominant                                                           | ACK  |
+| 4    | good frame: CRC right, acknowledged, EOF intact (at the last EOF bit)       | EOK  |
+| 5    | ESI recessive: the transmitter is error passive                             | ESI  |
+| 6    | ACK slot recessive: nobody acknowledged                                     | NAK  |
+| 7    | overload flag (dominant in the last EOF bit or the intermission)            | OVL  |
+| 8    | CRC error (CRC or FD stuff count wrong)                                     | CRC  |
+| 9    | stuff error (six equal bits, which is also an error flag) or a wrong fixed-form bit | STF |
+| 10   | TRIG0 pulse width, as before                                                |      |
+| 11   | identifier complete and its low four bits equal SW15..SW12                  | ID   |
+
+TRIG1 pulses on every start of frame, TRIG2 is high during the fast data
+phase (from the BRS sample point to the CRC delimiter's), TRIG3 pulses on any
+error (CRC, stuff, form, no ACK). LED15..12 show the low four bits of the last
+identifier, LED11 is lit while frames are on the bus. Display modes: 0 good
+frames per second, 1 frame starts per second, 2 CRC errors, 3 stuff/form
+errors; modes 4 and 5 (SQI+) and the OLED's SQI+ bar are T1S only. The OLED's
+last slot counts frames with a 29-bit identifier (`EXT`).
+
+Limits and things not yet tried:
+
+- **Not yet tried on a real bus.** The tap's receivers switch at about 0.1 V
+  where a CAN transceiver switches at 0.5 to 0.9 V, so they release a slow
+  recessive edge late and can react to ringing a CAN node ignores. In
+  simulation the decoder tolerates a release up to 75 ns late at 8 Mbit/s
+  (it fails at 95 ns); glitches under 20 ns are filtered.
+- Bit rates are fixed at build time.
+- The ID trigger only compares four bits, because there are only four
+  switches.
+- An FD frame whose ESI bit is recessive has no edge at the start of the fast
+  phase, so the decoder relies on its own idea of the transmitter's sample
+  points (80 % nominal, 72 % data) until the next edge.
+- A recessive `res` bit (CAN XL) ends the frame as a form error.
+
 ## Signal quality from timing jitter (SQI+)
 
 Every transmission gets a signal-quality figure on the same 0..31 scale as
@@ -201,6 +273,8 @@ receivers' floor then goes into `SQI_FLOOR2_X256`.
 - `rtl/plca_track.vhd`: after a beacon, counts transmit opportunities
   (32 bit times of silence each, or one per transmission) to attribute each
   packet to a PLCA node ID.
+- `rtl/proto_detect.vhd`, `rtl/canfd_rx.vhd`: the CAN side, see
+  [CAN and CAN FD](#can-and-can-fd).
 - `rtl/top.vhd`: switches, LEDs, display, pulse stretching.
 - `rtl/oled_status.vhd`: the OLED subsystem (rate counters, text screen, SSD1331 driver).
 
@@ -233,6 +307,17 @@ good/bad FCS, ESDERR, ESDJAB, bursts, runts, invalid symbols, truncated
 transmissions, DME violations, heartbeat and the switch gating and pulse
 widths. `sim/tb_oled.vhd` checks the OLED power-up sequence and the rendered
 frame. Both are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
+
+`sim/tb_canfd.vhd` (run with `sim/run_canfd.sh`, also in `ci/check.sh`) puts
+two CTU CAN FD controllers from `third_party/CTU-CAN-FD` on a simulated bus,
+one sending and one acknowledging, with a clock 0.3 % off the monitor's, and
+checks that the decoder agrees with them on 38 frames: classic and FD, base
+and extended, every data length class, all-zero and all-one data, frames
+whose CRC or data field ends on a stuff bit. It then flips a bit only the
+monitor sees (CRC error), disturbs the bus (error flag), removes the
+acknowledging node (no ACK), swaps CANH/CANL, and switches to T1S activity and
+back to check the autodetect. It needs the submodule
+(`git submodule update --init third_party/CTU-CAN-FD`).
 
 ### Waveforms
 

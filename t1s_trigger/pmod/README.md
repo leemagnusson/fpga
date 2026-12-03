@@ -150,6 +150,8 @@ part and not in it).
   decoded everything one bit late. With the testbench's line model behaving
   like a single receiver, every check failed for positive-first transmissions;
   the standard leaves the start polarity to the PHY.)
+- **CAN.** The same tap works on a CAN or CAN FD bus: CANH to A, CANL to B,
+  bus ground to J3 pin 3, JP1 off. See "CAN and CAN FD" in `../README.md`.
 - **Scope trigger.** J4 carries TRIG0 through 49.9 R. Into a 50 R scope input
   you get about 1.6 V, into 1 M about 3.3 V. The J5 pins are 3.3 V logic
   through 33 R for a logic analyser.
