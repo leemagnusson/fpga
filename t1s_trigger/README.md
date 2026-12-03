@@ -169,14 +169,25 @@ transmitter by restarting its bit on every recessive-to-dominant edge, removes
 stuff bits, checks the fixed stuff bits and the stuff count of FD frames, and
 checks CRC15 / CRC17 / CRC21.
 
+Its sample points are its own and do not have to match the bus settings:
+
+- Nominal: 65 %. The BRS bit is cut short at the transmitter's sample point
+  (a 75 % node ends it after 0.79 µs), so it must be read before that.
+- Data phase: 84 %. The tap sees a dominant bit end late (see the limits
+  below), so a lone recessive bit only shows in the last part of its 125 ns.
+- The length of the BRS bit depends on the transmitter's sample points. The
+  decoder measures it on the edge into the (normally dominant) ESI bit and
+  uses the last measurement for the CRC delimiter and for frames whose ESI
+  bit is recessive.
+
 The switches, LEDs and OLED slots keep their positions; 4, 8 and 9 keep their
 meaning:
 
 | SW   | TRIG0 fires on (CAN)                                                       | OLED |
 |------|-----------------------------------------------------------------------------|------|
-| 0    | start of frame, at the SOF sample point (0.8 µs after the edge)             | SOF  |
+| 0    | start of frame, at the SOF sample point (0.65 µs after the edge)            | SOF  |
 | 1    | FD frame (FDF bit recessive)                                                | FDF  |
-| 2    | bit-rate switch: the BRS sample point, where the fast phase begins          | BRS  |
+| 2    | bit-rate switch: BRS bit recessive (at its sample point)                    | BRS  |
 | 3    | ACK slot dominant                                                           | ACK  |
 | 4    | good frame: CRC right, acknowledged, EOF intact (at the last EOF bit)       | EOK  |
 | 5    | ESI recessive: the transmitter is error passive                             | ESI  |
@@ -188,7 +199,7 @@ meaning:
 | 11   | identifier complete and its low four bits equal SW15..SW12                  | ID   |
 
 TRIG1 pulses on every start of frame, TRIG2 is high during the fast data
-phase (from the BRS sample point to the CRC delimiter's), TRIG3 pulses on any
+phase (from the end of the BRS bit to the CRC delimiter's sample point), TRIG3 pulses on any
 error (CRC, stuff, form, no ACK). LED15..12 show the low four bits of the last
 identifier, LED11 is lit while frames are on the bus. Display modes: 0 good
 frames per second, 1 frame starts per second, 2 CRC errors, 3 stuff/form
@@ -197,17 +208,22 @@ last slot counts frames with a 29-bit identifier (`EXT`).
 
 Limits and things not yet tried:
 
-- **Not yet tried on a real bus.** The tap's receivers switch at about 0.1 V
-  where a CAN transceiver switches at 0.5 to 0.9 V, so they release a slow
-  recessive edge late and can react to ringing a CAN node ignores. In
-  simulation the decoder tolerates a release up to 75 ns late at 8 Mbit/s
-  (it fails at 95 ns); glitches under 20 ns are filtered.
+- **Late release.** The tap's receivers switch at about 0.1 V where a CAN
+  transceiver switches at 0.5 to 0.9 V, so they follow the slow recessive
+  edge almost down to zero. On a real 1 / 8 Mbit/s bus (nodes at 75 % nominal
+  sample point) dominant bits came out 40 ns too long from one node and 80 ns
+  from another, with a 10 to 20 ns wobble at the end, and the other receiver
+  showed a 100 ns undershoot after each one. The decoder reads this cleanly;
+  in simulation it tolerates up to 95 ns (it fails at 110 ns) with node
+  sample points from 70 to 90 %. A bus that lets go more slowly than that
+  will show false stuff and CRC errors. Glitches under 20 ns are filtered.
 - Bit rates are fixed at build time.
 - The ID trigger only compares four bits, because there are only four
   switches.
 - An FD frame whose ESI bit is recessive has no edge at the start of the fast
-  phase, so the decoder relies on its own idea of the transmitter's sample
-  points (80 % nominal, 72 % data) until the next edge.
+  phase, so the decoder uses the BRS bit length it measured on an earlier
+  frame. If the very first rate-switched frame after power-up is one of
+  these, it is misread.
 - A recessive `res` bit (CAN XL) ends the frame as a form error.
 
 ## Signal quality from timing jitter (SQI+)
@@ -310,7 +326,9 @@ frame. Both are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
 
 `sim/tb_canfd.vhd` (run with `sim/run_canfd.sh`, also in `ci/check.sh`) puts
 two CTU CAN FD controllers from `third_party/CTU-CAN-FD` on a simulated bus,
-one sending and one acknowledging, with a clock 0.3 % off the monitor's, and
+one sending and one acknowledging, with a clock 0.3 % off the monitor's and a
+tap model that releases dominant 80 ns late (generics `RX_LATE_NS`,
+`NOM_SP_TQ` for the nodes' sample point), and
 checks that the decoder agrees with them on 38 frames: classic and FD, base
 and extended, every data length class, all-zero and all-one data, frames
 whose CRC or data field ends on a stuff bit. It then flips a bit only the

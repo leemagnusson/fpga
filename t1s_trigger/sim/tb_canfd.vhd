@@ -14,7 +14,8 @@
 -- going low, and lets go of it late (RX_LATE_NS), which is what the low RS-485
 -- thresholds do with a slow recessive edge.
 --
--- Bit rates: 1 Mbit/s nominal (80 % sample point), 8 Mbit/s data phase (70 %).
+-- Bit rates: 1 Mbit/s nominal (75 % sample point, NOM_SP_TQ), 8 Mbit/s data phase (70 %).
+-- The defaults are what a real bus showed: 75 % nodes, release 80 ns late.
 -- Prints "TB PASSED" and stops, or fails an assertion. Needs the CTU core in
 -- library ctu_can_fd_rtl (see sim/run_canfd.sh).
 library ieee;
@@ -27,7 +28,8 @@ use ctu_can_fd_rtl.can_types_pkg.all;
 
 entity tb_canfd is
     generic (
-        RX_LATE_NS : natural := 30     -- extra delay of the tap receiver on dominant -> recessive, ns
+        RX_LATE_NS : natural := 80;    -- extra delay of the tap receiver on dominant -> recessive, ns
+        NOM_SP_TQ  : natural := 15     -- the nodes' nominal sample point in 50 ns quanta of 20 (15: 75 %)
     );
 end entity tb_canfd;
 
@@ -205,10 +207,11 @@ begin
             ra.wr <= '0'; rb.wr <= '0';
         end procedure;
 
-        -- 1 Mbit/s: 50 ns quanta, 1 + 8 + 7 + 4 = 20, sampled at 80 %.
+        -- 1 Mbit/s: 50 ns quanta, 1 + 8 + PH1 + PH2 = 20, sampled after NOM_SP_TQ of them.
         -- 8 Mbit/s: 12.5 ns quanta, 1 + 3 + 3 + 3 = 10, sampled at 70 %.
         constant BTR    : std_logic_vector(31 downto 0) :=
-            std_logic_vector(to_unsigned(3, 5) & to_unsigned(8, 8) & to_unsigned(4, 6) & to_unsigned(7, 6) & to_unsigned(8, 7));
+            std_logic_vector(to_unsigned(2, 5) & to_unsigned(8, 8) & to_unsigned(20 - NOM_SP_TQ, 6)
+                             & to_unsigned(NOM_SP_TQ - 9, 6) & to_unsigned(8, 7));
         constant BTR_FD : std_logic_vector(31 downto 0) :=
             std_logic_vector(to_unsigned(2, 5) & to_unsigned(2, 8) & '0' & to_unsigned(3, 5) & '0' & to_unsigned(3, 5) & '0' & to_unsigned(3, 6));
         -- MODE: FD on, receive buffer auto mode. SETTINGS: enable; node A also gives up after one attempt
