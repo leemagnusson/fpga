@@ -81,6 +81,10 @@ entity vga_status is
         sc_in_data  : in  std_logic := '0';
         sc_byte     : in  std_logic_vector(7 downto 0) := (others => '0');
         sc_byte_stb : in  std_logic := '0';
+        sc_in_fld   : in  std_logic := '0';                    -- a longer field (CAN identifier, CRC):
+        sc_fld_val  : in  std_logic_vector(31 downto 0) := (others => '0');   -- hex digits from the left,
+        sc_fld_nd   : in  std_logic_vector(3 downto 0) := (others => '0');    -- this many
+        sc_fld_stb  : in  std_logic := '0';
         sc_tick     : in  std_logic := '0';
         sc_tick_red : in  std_logic := '0';
         sc_trig     : in  std_logic := '0';
@@ -537,7 +541,15 @@ architecture rtl of vga_status is
         end loop;
         return to_unsigned(0, 3);
     end function;
+    signal sc_in, sc_stb : std_logic;
+    signal sc_val   : std_logic_vector(31 downto 0);
+    signal sc_nd    : std_logic_vector(3 downto 0);
 begin
+    -- what the bus view prints in its lower band: data bytes, and longer fields
+    sc_in  <= sc_in_data or sc_in_fld;
+    sc_stb <= sc_byte_stb or sc_fld_stb;
+    sc_val <= sc_fld_val when sc_fld_stb = '1' else sc_byte & x"000000";
+    sc_nd  <= sc_fld_nd  when sc_fld_stb = '1' else x"2";
     assert DEF_SPEED < N_SPD report "vga_status: no such scroll speed" severity failure;
     assert H_ACT <= 2**AW report "vga_status: the graph memory is narrower than the screen" severity failure;
     assert GH >= 16 and GH < 4096 and GY0 + 4 * GP + SC_H <= V_ACT report "vga_status: the graphs do not fit" severity failure;
@@ -925,7 +937,7 @@ begin
         generic map (H_ACT => H_ACT, SCALE => S, COL_CLKS => SC_COL_CLKS)
         port map (
             clk => clk, rx_i => sc_rx, rxn_i => sc_rxn, mode_can => mode_can,
-            state => sc_state, in_data => sc_in_data, byte => sc_byte, byte_stb => sc_byte_stb,
+            state => sc_state, in_data => sc_in, val => sc_val, nd => sc_nd, val_stb => sc_stb,
             tick => sc_tick, tick_red => sc_tick_red, trig => sc_trig,
             pclk => pclk, frame_start => frame_start, eol => eol_s, hc => hc_u,
             line_on => ln_sc, ly => ln_sly, rgb => sc_rgb, on_o => sc_on, lab => sc_lab);
