@@ -7,6 +7,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use work.t1s_pkg.all;
 use work.trig_screen_pkg.all;
+use work.vga_pkg.all;
 
 entity top is
     generic (
@@ -96,6 +97,21 @@ architecture rtl of top is
     signal mode      : unsigned(2 downto 0) := (others => '0');
     signal oled_ev   : std_logic_vector(N_RATES - 1 downto 0);
     signal rates     : t_rates(0 to N_RATES - 1);
+    -- bus view: what each decoder makes of the line
+    signal t_state   : std_logic_vector(3 downto 0);
+    signal t_in_data, t_octet_stb, t_sym_stb : std_logic;
+    signal t_octet   : std_logic_vector(7 downto 0);
+    signal c_state   : std_logic_vector(4 downto 0);
+    signal c_in_data, c_byte_stb, c_bit_stb, c_bit_stuff : std_logic;
+    signal c_byte    : std_logic_vector(7 downto 0);
+    signal sc_state  : std_logic_vector(4 downto 0);
+    signal sc_in_data, sc_byte_stb, sc_tick, sc_tick_red : std_logic;
+    signal sc_byte   : std_logic_vector(7 downto 0);
+    -- the game (vga_rally)
+    signal msg_start : std_logic;
+    signal px_x, px_y : unsigned(11 downto 0);
+    signal px_frame, game_on : std_logic;
+    signal game_rgb  : std_logic_vector(11 downto 0);
     signal pclk      : std_logic;
     signal disp_val  : std_logic_vector(15 downto 0);
     signal disp_dp   : std_logic_vector(3 downto 0);
@@ -132,7 +148,9 @@ begin
             ev_esd_jab => ev_esd_jab, ev_burst => ev_burst, ev_crc_err => ev_crc_err,
             ev_runt => ev_runt, ev_proto_err => ev_proto_err, ev_hb => ev_hb,
             ev_node => ev_node, carrier => carrier, in_packet => in_packet,
-            plca_synced => plca_synced, to_mark => t_to_mark, tx_id => tx_id, frame_octets => frame_octets);
+            plca_synced => plca_synced, to_mark => t_to_mark, tx_id => tx_id, frame_octets => frame_octets,
+            dbg_state => t_state, in_data => t_in_data, octet => t_octet, octet_stb => t_octet_stb,
+            sym_stb => t_sym_stb);
 
     -- ---- which bus is it, and the CAN FD decoder ---------------------------
     u_det : entity work.proto_detect
@@ -145,7 +163,9 @@ begin
             ev_ack => c_ack, ev_nak => c_nak, ev_ok => c_ok, ev_ovl => c_ovl,
             ev_crc_err => c_crc, ev_stuff_err => c_stuff, ev_form_err => c_form,
             busy => c_busy, data_phase => c_fast, id => c_id, ide => c_ide,
-            fdf => open, brs => open, dlc => open);
+            fdf => open, brs => open, dlc => open,
+            dbg_state => c_state, in_data => c_in_data, rx_byte => c_byte, rx_byte_stb => c_byte_stb,
+            bit_stb => c_bit_stb, bit_stuff => c_bit_stuff);
 
     -- the four ID switches are compared with the low four bits of the identifier
     c_idlow <= c_id(3 downto 0) when c_ide = '1' else c_id(21 downto 18);
@@ -340,6 +360,23 @@ begin
                   res_n => jb8_res, vccen => jb9_vccen, pmoden => jb10_pmoden);
 
     -- ---- VGA status screen --------------------------------------------------------
+    -- Easter egg: all switches up and a motor on the bus, see vga_rally
+    msg_start <= c_sof when mode_can = '1' else ev_sfd;
+    u_game : entity work.vga_rally
+        generic map (H_ACT => VMODES(G_VMODE).h_act, V_ACT => VMODES(G_VMODE).v_act, SCALE => VMODES(G_VMODE).scale,
+                     FPS => VMODES(G_VMODE).fps, WIN_CLKS => C_CLK_HZ / 2)
+        port map (clk => clk, sw => sw, mode_can => mode_can, byte => sc_byte, byte_stb => sc_byte_stb,
+                  frame_start => msg_start, frame_ok => cond(4), can_id => c_id(28 downto 18), can_ide => c_ide,
+                  pclk => pclk, px_x => px_x, px_y => px_y, px_frame => px_frame, rgb => game_rgb, on_o => game_on);
+
+    -- the bus view shows the decoder of the bus in use
+    sc_state    <= c_state     when mode_can = '1' else '0' & t_state;
+    sc_in_data  <= c_in_data   when mode_can = '1' else t_in_data;
+    sc_byte     <= c_byte      when mode_can = '1' else t_octet;
+    sc_byte_stb <= c_byte_stb  when mode_can = '1' else t_octet_stb;
+    sc_tick     <= c_bit_stb   when mode_can = '1' else t_sym_stb;
+    sc_tick_red <= c_bit_stuff when mode_can = '1' else '0';
+
     u_vclk : entity work.vga_clk
         generic map (G_SIM => G_SIM, MODE => G_VMODE)
         port map (clk_in => clk, pclk => pclk, locked => open);
@@ -350,5 +387,9 @@ begin
                   rates => rates, sqi_last => sqi_last, sqi_min => sqi_min_1s, sqi => sqi, sqi_valid => sqi_valid,
                   ev_good => cond(4), ev_start => cond(0), ev_err => any_err, activity => activity,
                   faster => btn_press(0), slower => btn_press(1), hold => '0',     -- BTNR, BTNL
+                  sc_rx => rx_p, sc_rxn => rxn_p, sc_state => sc_state, sc_in_data => sc_in_data,
+                  sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
+                  sc_trig => trig_hit,
+                  px_x => px_x, px_y => px_y, px_frame => px_frame, ovl_on => game_on, ovl_rgb => game_rgb,
                   pclk => pclk, vga_r => vga_r, vga_g => vga_g, vga_b => vga_b, vga_hs => vga_hs, vga_vs => vga_vs);
 end architecture rtl;

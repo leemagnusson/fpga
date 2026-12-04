@@ -90,7 +90,14 @@ entity canfd_rx is
         ide          : out std_logic := '0';
         fdf          : out std_logic := '0';
         brs          : out std_logic := '0';
-        dlc          : out std_logic_vector(3 downto 0) := (others => '0')
+        dlc          : out std_logic_vector(3 downto 0) := (others => '0');
+        -- for the bus view (vga_scope)
+        dbg_state    : out std_logic_vector(4 downto 0);                       -- position of the state in t_st
+        in_data      : out std_logic;                                          -- level: in the data field
+        rx_byte      : out std_logic_vector(7 downto 0) := (others => '0');    -- a data byte ...
+        rx_byte_stb  : out std_logic := '0';                                   -- ... valid for one clock
+        bit_stb      : out std_logic;                                          -- a bit was sampled
+        bit_stuff    : out std_logic                                           -- and it is a stuff bit
     );
 end entity canfd_rx;
 
@@ -136,6 +143,7 @@ architecture rtl of canfd_rx is
     signal acked    : std_logic := '0';
     signal ack2     : std_logic := '0';
     signal rec_cnt  : unsigned(3 downto 0) := (others => '0');
+    signal byte_sh  : std_logic_vector(6 downto 0) := (others => '0');
 
     signal c15 : std_logic_vector(14 downto 0) := (others => '0');
     signal c17 : std_logic_vector(16 downto 0) := (others => '0');
@@ -179,6 +187,10 @@ begin
     fdf <= fdf_r;
     brs <= brs_r;
     dlc <= dlc_r;
+    dbg_state <= std_logic_vector(to_unsigned(t_st'pos(state), 5));
+    in_data   <= '1' when state = ST_DATA else '0';
+    bit_stb   <= smp_r when state /= ST_IDLE and state /= ST_INTEG else '0';
+    bit_stuff <= expect_stuff or fsb_next;
 
     process (clk)
         variable p        : natural range 0 to 511;
@@ -207,6 +219,7 @@ begin
             ev_sof <= '0'; ev_arb <= '0'; ev_fdf <= '0'; ev_brs <= '0'; ev_esi <= '0';
             ev_ack <= '0'; ev_nak <= '0'; ev_ok <= '0'; ev_ovl <= '0';
             ev_crc_err <= '0'; ev_stuff_err <= '0'; ev_form_err <= '0';
+            rx_byte_stb <= '0';
 
             s0 <= rxd; s1 <= s0;
             if s1 = s0 then f <= s1; end if;
@@ -429,6 +442,11 @@ begin
                             end if;
 
                         when ST_DATA =>
+                            byte_sh <= byte_sh(5 downto 0) & b;
+                            if cnt(2 downto 0) = 0 then
+                                rx_byte     <= byte_sh & b;
+                                rx_byte_stb <= '1';
+                            end if;
                             if cnt = 0 then to_crc := true; else cnt <= cnt - 1; end if;
 
                         when ST_CRC =>

@@ -146,6 +146,27 @@ header, the names and the fourth graph follow the autodetect.
 | WORST SQI+ (T1S) | worst SQI+ in the column's time; nothing when no transmission | 0 to 31 |
 | FRAME STARTS/S (CAN) | frame starts, on the scale of the first graph, so the gap to it is the frames that failed | as the first graph |
 
+Below the graphs is the **bus view**: what was on the bus around the last
+TRIG0 hit, as a logic analyser would show it. The trigger is the yellow line
+in the middle of the screen.
+
+| Row | Shows |
+|-----|-------|
+| waveform | the line at three levels: positive, idle, negative (CAN only uses idle and one other) |
+| ticks | one per decoded bit (CAN; a stuff bit in red) or 5B symbol (T1S) |
+| states | what the decoder took each stretch for, as a coloured band, with its three-letter name where the band is wide enough (`SOF ID RTR IDE FDF RES BRS DAT CRC ACK EOF` on CAN, `SYN SSD PRE SFD DAT ESD` on T1S) |
+| bytes | the data bytes in hex, each in a box under the bits it came from |
+
+One pixel is 30 ns. That is the coarsest step at which a byte of either bus
+(1 µs on CAN FD at 8 Mbit/s, 0.8 µs on T1S) is still wide enough for two hex
+digits, and one bit at 1 Mbit/s for a state name; on 1920 pixels it shows
+28.8 µs either side of the trigger. At that scale single T1S line cells
+(40 ns) merge into a band; the states and bytes are what to read there. A
+new capture is taken whenever one is on screen and the next trigger comes,
+so the view can change every frame; without triggers it keeps the last one.
+The states lag the wire by the decoder's own delay (on CAN a bit is known at
+its sample point). `rtl/vga_scope.vhd`.
+
 **Scroll speed.** BTNR makes the graphs scroll faster, BTNL slower. Scrolling
 is locked to the video frames: a new column every 1, 2, 3, 6, 12, 30 or 60
 frames. At the fastest setting (the power-up default) the graphs move one
@@ -193,6 +214,18 @@ the stored count with a threshold that steps down line by line. Counting runs
 on the 100 MHz clock; the pixel clock (a second MMCM, `rtl/vga_clk.vhd`) ends
 a column in the vertical blanking and picks the counts up through holding
 registers, so a frame is never drawn with a half-updated picture.
+
+### Easter egg
+
+All 16 switches up, and a motor on the bus sending its `MotorStatus` message
+more than 60 times a second: the screen turns into *Joint Rally*, a
+bat-and-ball game. The motor's `joint_position` moves the left bat (half a
+radian either way from where the joint was when the game started is the full
+travel). One motor plays the machine; the second motor heard from takes the
+right bat. First to nine. A switch down, or the motors stopping, brings the
+status screen back. Works on CAN FD (identifier 0x180 + node, 64 bytes) and
+on 10BASE-T1S (the same 64 bytes from octet 24, packet type 0x0180 + node).
+All of it is in `rtl/vga_rally.vhd`; `sim/tb_rally.vhd` plays it.
 
 ## Trigger timing
 
@@ -389,7 +422,7 @@ transmissions, DME violations, heartbeat and the switch gating and pulse
 widths. `sim/tb_oled.vhd` checks the OLED power-up sequence and the rendered
 frame, `sim/tb_seg7.vhd` the decimal seven-segment digits. `sim/tb_vga.vhd`
 follows one VGA frame pixel by pixel (sync timing, text colours, each graph
-drawn) and writes it to `sim/vga_frame.ppm`; `-gMODE=n` and `-gCAN=true`
+drawn) and writes it to `sim/vga_frame.ppm`, with made-up bus traffic for the bus view; `-gMODE=n` and `-gCAN=true`
 render the other modes and the CAN screen, `-gREAL_FRAMES=n` checks the
 once-per-frame column timing (the other runs take a column per line to fill
 the graphs quickly). All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
