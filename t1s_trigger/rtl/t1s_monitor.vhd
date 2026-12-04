@@ -30,7 +30,13 @@ entity t1s_monitor is
         plca_synced  : out std_logic;
         to_mark      : out std_logic;             -- level: parity of the node ID whose transmit opportunity it is
         tx_id        : out unsigned(7 downto 0);
-        frame_octets : out unsigned(15 downto 0)
+        frame_octets : out unsigned(15 downto 0);
+        -- for the bus view (see t1s_pcs_rx)
+        dbg_state    : out std_logic_vector(3 downto 0);
+        in_data      : out std_logic;
+        octet        : out std_logic_vector(7 downto 0);
+        octet_stb    : out std_logic;
+        sym_stb      : out std_logic
     );
 end entity t1s_monitor;
 
@@ -58,7 +64,8 @@ begin
             ev_esd_jab => ev_esd_jab, ev_burst => ev_burst, ev_crc_err => ev_crc_err,
             ev_runt => ev_runt, ev_proto_err => ev_proto_err, ev_hb => ev_hb,
             in_beacon => in_beacon, beacon_end => beacon_end,
-            in_packet => in_packet, frame_octets => frame_octets);
+            in_packet => in_packet, frame_octets => frame_octets,
+            dbg_state => dbg_state, in_data => in_data, octet => octet, octet_stb => octet_stb, sym_stb => sym_stb);
 
     u_plca : entity work.plca_track
         port map (
