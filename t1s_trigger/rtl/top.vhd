@@ -104,6 +104,10 @@ architecture rtl of top is
     signal c_state   : std_logic_vector(4 downto 0);
     signal c_in_data, c_byte_stb, c_bit_stb, c_bit_stuff : std_logic;
     signal c_byte    : std_logic_vector(7 downto 0);
+    signal c_fld, c_fld_stb : std_logic;
+    signal c_fld_val : std_logic_vector(31 downto 0);
+    signal c_fld_nd  : std_logic_vector(3 downto 0);
+    signal sc_in_fld, sc_fld_stb : std_logic;
     signal sc_state  : std_logic_vector(4 downto 0);
     signal sc_in_data, sc_byte_stb, sc_tick, sc_tick_red : std_logic;
     signal sc_byte   : std_logic_vector(7 downto 0);
@@ -165,7 +169,8 @@ begin
             busy => c_busy, data_phase => c_fast, id => c_id, ide => c_ide,
             fdf => open, brs => open, dlc => open,
             dbg_state => c_state, in_data => c_in_data, rx_byte => c_byte, rx_byte_stb => c_byte_stb,
-            bit_stb => c_bit_stb, bit_stuff => c_bit_stuff);
+            bit_stb => c_bit_stb, bit_stuff => c_bit_stuff,
+            fld => c_fld, fld_val => c_fld_val, fld_nd => c_fld_nd, fld_stb => c_fld_stb);
 
     -- the four ID switches are compared with the low four bits of the identifier
     c_idlow <= c_id(3 downto 0) when c_ide = '1' else c_id(21 downto 18);
@@ -376,6 +381,8 @@ begin
     sc_byte_stb <= c_byte_stb  when mode_can = '1' else t_octet_stb;
     sc_tick     <= c_bit_stb   when mode_can = '1' else t_sym_stb;
     sc_tick_red <= c_bit_stuff when mode_can = '1' else '0';
+    sc_in_fld   <= c_fld and mode_can;          -- CAN identifier and CRC, shown like the bytes
+    sc_fld_stb  <= c_fld_stb and mode_can;
 
     u_vclk : entity work.vga_clk
         generic map (G_SIM => G_SIM, MODE => G_VMODE)
@@ -389,6 +396,7 @@ begin
                   faster => btn_press(0), slower => btn_press(1), hold => '0',     -- BTNR, BTNL
                   sc_rx => rx_p, sc_rxn => rxn_p, sc_state => sc_state, sc_in_data => sc_in_data,
                   sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
+                  sc_in_fld => sc_in_fld, sc_fld_val => c_fld_val, sc_fld_nd => c_fld_nd, sc_fld_stb => sc_fld_stb,
                   sc_trig => trig_hit,
                   px_x => px_x, px_y => px_y, px_frame => px_frame, ovl_on => game_on, ovl_rgb => game_rgb,
                   pclk => pclk, vga_r => vga_r, vga_g => vga_g, vga_b => vga_b, vga_hs => vga_hs, vga_vs => vga_vs);

@@ -155,7 +155,7 @@ in the middle of the screen.
 | waveform | the line at three levels: positive, idle, negative (CAN only uses idle and one other) |
 | ticks | one per decoded bit (CAN; a stuff bit in red) or 5B symbol (T1S) |
 | states | what the decoder took each stretch for, as a coloured band, with its three-letter name where the band is wide enough (`SOF ID RTR IDE FDF RES BRS DAT CRC ACK EOF` on CAN, `SYN SSD PRE SFD DAT ESD` on T1S) |
-| bytes | the data bytes in hex, each in a box under the bits it came from |
+| bytes | the data bytes in hex, each in a box under the bits it came from. On CAN also the identifier (3 digits; all 29 bits as 8 digits after the extension) and the CRC as received (4, 5 or 6 digits for CRC15, 17, 21) |
 
 One pixel is 30 ns. That is the coarsest step at which a byte of either bus
 (1 µs on CAN FD at 8 Mbit/s, 0.8 µs on T1S) is still wide enough for two hex
@@ -261,17 +261,20 @@ In CAN mode LED10 blinks once every two seconds and the OLED header shows
 **Decoder** (`rtl/canfd_rx.vhd`). Passive: it never drives the bus and never
 acknowledges. Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
 without bit-rate switching, 1 Mbit/s nominal and 8 Mbit/s in the data phase
-(generics `NBT`, `NSP`, `DBT`, `DSP`, in 5 ns steps). It follows the
+(generics `NBT`, `NSP`, `DBT`, in 5 ns steps). It follows the
 transmitter by restarting its bit on every recessive-to-dominant edge, removes
 stuff bits, checks the fixed stuff bits and the stuff count of FD frames, and
 checks CRC15 / CRC17 / CRC21.
 
-Its sample points are its own and do not have to match the bus settings:
+Its bit timing is its own and does not have to match the bus settings:
 
 - Nominal: 65 %. The BRS bit is cut short at the transmitter's sample point
   (a 75 % node ends it after 0.79 µs), so it must be read before that.
-- Data phase: 84 %. The tap sees a dominant bit end late (see the limits
-  below), so a lone recessive bit only shows in the last part of its 125 ns.
+- Data phase: no sample point. The tap sees a dominant bit end late (see the
+  limits below): 65 ns with one node and 100 ns with another were measured,
+  which leaves only the last 20 to 30 ns of a lone 125 ns recessive bit.
+  Dominant edges are on time, so a bit counts as recessive if the bus was
+  seen recessive at any time in it.
 - The length of the BRS bit depends on the transmitter's sample points. The
   decoder measures it on the edge into the (normally dominant) ESI bit and
   uses the last measurement for the CRC delimiter and for frames whose ESI

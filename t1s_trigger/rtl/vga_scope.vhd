@@ -6,7 +6,8 @@
 --   ticks      one per decoded bit (CAN; a stuff bit in red) or 5B symbol (T1S)
 --   states     what the decoder took each stretch for, as a coloured band with
 --              a three-letter name wherever the band is wide enough
---   bytes      the data bytes, each in a box under the bits it came from
+--   bytes      the data bytes, each in a box under the bits it came from; the CAN
+--              identifier and the CRC as received get a box the same way
 --
 -- The trigger is in the middle of the screen (yellow line). One pixel is
 -- COL_CLKS clocks: 30 ns by default, the coarsest step at which a byte of
@@ -47,8 +48,9 @@ entity vga_scope is
         mode_can  : in  std_logic;
         state     : in  std_logic_vector(4 downto 0);     -- decoder state (names and colours below)
         in_data   : in  std_logic;                        -- level: data field
-        byte      : in  std_logic_vector(7 downto 0);
-        byte_stb  : in  std_logic;                        -- a data byte is complete
+        val       : in  std_logic_vector(31 downto 0);    -- a byte or field, hex digits from the left
+        nd        : in  std_logic_vector(3 downto 0);     -- how many digits (2 for a byte)
+        val_stb   : in  std_logic;                        -- it is complete
         tick      : in  std_logic;                        -- a bit (CAN) or symbol (T1S) was decoded
         tick_red  : in  std_logic;                        -- ... and it is a stuff bit
         trig      : in  std_logic;
@@ -74,9 +76,7 @@ architecture rtl of vga_scope is
     -- one bit at 1 Mbit/s (SOF, RTR, IDE, FDF, ACK ...)
     constant CHW_ST : natural := CHW - 1;
     constant ST_TXT : natural := 3 * CHW_ST - 1;    -- a state name: 32 pixels
-    constant BY_TXT : natural := 2 * CHW;           -- a byte
     constant ST_MIN : natural := ST_TXT + 1;        -- narrowest run that gets its name (one pixel is its left edge)
-    constant BY_MIN : natural := BY_TXT + 2;
 
     -- rows of the view
     constant WH     : natural := sc_wave_h(SCALE);
@@ -142,8 +142,9 @@ architecture rtl of vga_scope is
     constant COL_ROM : t_col_rom := make_cols;
 
     -- ---- the rings: [1:0] lowest level, [3:2] highest (0 negative, 1 idle, 2 positive),
-    --      [8:4] state, [9] in data, [10] byte complete, [18:11] the byte, [19] tick, [20] red tick
-    subtype t_word is std_logic_vector(20 downto 0);
+    --      [8:4] state, [9] in data, [10] value complete, [42:11] the value, [46:43] its digits,
+    --      [47] tick, [48] red tick
+    subtype t_word is std_logic_vector(48 downto 0);
     type t_ram is array (0 to 2**(AW + 1) - 1) of t_word;
     signal ram : t_ram := (others => (others => '0'));
 
@@ -154,7 +155,8 @@ architecture rtl of vga_scope is
     signal ccnt     : natural range 0 to COL_CLKS - 1 := 0;
     signal lmin, lmax, llast : unsigned(1 downto 0) := "01";
     signal c_bstb, c_tick, c_tred, c_trig : std_logic := '0';
-    signal c_byte   : std_logic_vector(7 downto 0) := (others => '0');
+    signal c_val    : std_logic_vector(31 downto 0) := (others => '0');
+    signal c_nd     : std_logic_vector(3 downto 0) := (others => '0');
     type t_cap is (FILL, ARMED, POST, DONE);
     signal cap      : t_cap := FILL;
     signal widx     : unsigned(AW - 1 downto 0) := (others => '0');
@@ -185,7 +187,7 @@ architecture rtl of vga_scope is
     signal cur_st   : std_logic_vector(4 downto 0) := (others => '0');
     signal st_start, by_start : unsigned(AW downto 0) := (others => '0');
     signal by_open  : std_logic := '0';
-    subtype t_ent is std_logic_vector(18 downto 0);          -- [18:8] first pixel, [7:0] state or byte
+    subtype t_ent is std_logic_vector(46 downto 0);          -- [46:36] first pixel, [35:32] digits, [31:0] state or value
     type t_list is array (0 to 127) of t_ent;
     signal lst_st, lst_by : t_list := (others => (others => '0'));
     signal n_st, n_by : unsigned(7 downto 0) := (others => '0');
@@ -203,8 +205,8 @@ architecture rtl of vga_scope is
     signal ld       : std_logic_vector(1 downto 0) := "00";
     signal act_1, act_2, act_3 : std_logic := '0';
     signal cpx_1, cpx_2 : natural range 0 to CHW - 1 := 0;
-    signal ck_1     : natural range 0 to 3 := 0;
-    signal pay_1    : std_logic_vector(7 downto 0) := (others => '0');
+    signal ck_1, lck_1 : natural range 0 to 7 := 0;
+    signal pay_1    : std_logic_vector(31 downto 0) := (others => '0');
     signal char_2   : t_char := 0;
     signal g_3      : std_logic_vector(4 downto 0) := (others => '0');
     signal gcol_3   : natural range 0 to 7 := 0;
@@ -242,16 +244,16 @@ begin
             we <= '0';
             if col_end then
                 ccnt <= 0;
-                wd <= ((tick and tick_red) or c_tred) & (tick or c_tick) & c_byte & (byte_stb or c_bstb) & in_data & state
+                wd <= ((tick and tick_red) or c_tred) & (tick or c_tick) & c_nd & c_val & (val_stb or c_bstb) & in_data & state
                       & std_logic_vector(mx) & std_logic_vector(mn);
-                if byte_stb = '1' then wd(18 downto 11) <= byte; end if;
+                if val_stb = '1' then wd(46 downto 11) <= nd & val; end if;
                 wa <= wbuf & widx;
                 lmin <= lv; lmax <= lv;
                 c_bstb <= '0'; c_tick <= '0'; c_tred <= '0';
             else
                 ccnt <= ccnt + 1;
                 lmin <= mn; lmax <= mx;
-                if byte_stb = '1' then c_bstb <= '1'; c_byte <= byte; end if;
+                if val_stb = '1' then c_bstb <= '1'; c_val <= val; c_nd <= nd; end if;
                 if tick = '1' then c_tick <= '1'; c_tred <= tick_red; end if;
             end if;
             if trig = '1' then c_trig <= '1'; end if;
@@ -324,7 +326,7 @@ begin
         variable y      : natural range 0 to 255;
         variable hit    : boolean;
         variable n      : unsigned(7 downto 0);
-        variable last_ck : natural range 0 to 3;
+        variable txt    : natural range 0 to 255;
         variable ra     : unsigned(6 downto 0);
         variable p      : t_rgb;
         variable o      : std_logic;
@@ -381,7 +383,7 @@ begin
                     st_idx := to_integer(unsigned(std_logic_vector'(d_can & cur_st)));
                     if len >= ST_MIN and COL_ROM(st_idx) /= x"000" and n_st /= 127 then
                         lst_st(to_integer(n_st(6 downto 0))) <=
-                            std_logic_vector(resize(st_start + shift_right(len - ST_TXT + 1, 1), 11)) & "000" & cur_st;
+                            std_logic_vector(resize(st_start + shift_right(len - ST_TXT + 1, 1), 11)) & x"0000000" & "000" & cur_st;
                         n_st <= n_st + 1;
                     end if;
                 end if;
@@ -390,9 +392,10 @@ begin
                 if sx_2 /= H_ACT then
                     if w(10) = '1' and by_open = '1' then
                         len := sx_2 - by_start + 1;
-                        if len >= BY_MIN and n_by /= 127 then
+                        txt := CHW * to_integer(unsigned(w(46 downto 43)));
+                        if len >= txt + 2 and n_by /= 127 then
                             lst_by(to_integer(n_by(6 downto 0))) <=
-                                std_logic_vector(resize(by_start + shift_right(len - BY_TXT, 1), 11)) & w(18 downto 11);
+                                std_logic_vector(resize(by_start + shift_right(len - txt, 1), 11)) & w(46 downto 11);
                             n_by <= n_by + 1;
                         end if;
                         by_start <= sx_2 + 1;
@@ -435,8 +438,8 @@ begin
             end if;
 
             -- ---- label cursor: the next label of this band starts when hc reaches it ------
-            if row_st = '1' then n := n_st; last_ck := 2; else n := n_by; last_ck := 1; end if;
-            hit := lab_row = '1' and d_valid = '1' and act_1 = '0' and ld = "00" and idx < n and hc(10 downto 0) = unsigned(ent(18 downto 8))
+            if row_st = '1' then n := n_st; else n := n_by; end if;
+            hit := lab_row = '1' and d_valid = '1' and act_1 = '0' and ld = "00" and idx < n and hc(10 downto 0) = unsigned(ent(46 downto 36))
                    and hc < H_ACT;
             -- The list is read a label ahead (ent_q), so that the cursor has its next label in
             -- the clock after one ends; labels can be two pixels apart.
@@ -449,30 +452,30 @@ begin
                 act_1 <= '0';
                 ld    <= "01";
             elsif hit then
-                act_1 <= '1'; cpx_1 <= 0; ck_1 <= 0; pay_1 <= ent(7 downto 0);
+                act_1 <= '1'; cpx_1 <= 0; ck_1 <= 0; pay_1 <= ent(31 downto 0);
+                if row_st = '1' then lck_1 <= 2; else lck_1 <= (to_integer(unsigned(ent(35 downto 32))) - 1) mod 8; end if;
             elsif act_1 = '1' then
-                if ck_1 = last_ck and cpx_1 = 5 * LS - 1 then
+                if ck_1 = lck_1 and cpx_1 = 5 * LS - 1 then
                     -- the last dot of the last character: free for a label that starts right after
                     act_1 <= '0';
                     idx   <= idx + 1;
                     ent   <= ent_q;
                 elsif (row_st = '1' and cpx_1 = CHW_ST - 1) or cpx_1 = CHW - 1 then
                     cpx_1 <= 0;
-                    ck_1  <= ck_1 + 1;
+                    ck_1  <= (ck_1 + 1) mod 8;
+                    if row_st = '0' then pay_1 <= pay_1(27 downto 0) & "0000"; end if;   -- the next digit
                 else
                     cpx_1 <= cpx_1 + 1;
                 end if;
-            elsif lab_row = '1' and ld = "00" and idx < n and hc < H_ACT and hc(10 downto 0) > unsigned(ent(18 downto 8)) then
+            elsif lab_row = '1' and ld = "00" and idx < n and hc < H_ACT and hc(10 downto 0) > unsigned(ent(46 downto 36)) then
                 idx <= idx + 1;                     -- behind us (cannot happen with the lists as built): skip,
                 ld  <= "01";                        -- and read the list afresh
             end if;
             -- the character, its row of dots, the dot
             if row_st = '1' then
-                char_2 <= NAME_ROM(to_integer(unsigned(std_logic_vector'(d_can & pay_1(4 downto 0)))) * 4 + ck_1);
-            elsif ck_1 = 0 then
-                char_2 <= to_integer(unsigned(pay_1(7 downto 4)));
+                char_2 <= NAME_ROM(to_integer(unsigned(std_logic_vector'(d_can & pay_1(4 downto 0)))) * 4 + ck_1 mod 4);
             else
-                char_2 <= to_integer(unsigned(pay_1(3 downto 0)));
+                char_2 <= to_integer(unsigned(pay_1(31 downto 28)));
             end if;
             act_2 <= act_1; cpx_2 <= cpx_1;
             if frow < 7 then g_3 <= FONT(char_2)(frow); else g_3 <= (others => '0'); end if;
@@ -492,8 +495,8 @@ begin
                or (seg_hi = '1' and mx = 2 and mn <= 1) or (seg_lo = '1' and mn = 0 and mx >= 1) then
                 wave_3 <= '1';
             end if;
-            tick_3  <= w(19);
-            tred_3  <= w(20);
+            tick_3  <= w(47);
+            tred_3  <= w(48);
             stcol_3 <= COL_ROM(to_integer(unsigned(std_logic_vector'(d_can & w(8 downto 4)))));
             data_3  <= w(9) or w(10);
             -- box edges: where a byte completes and where the data starts; band edges: where the state changes
