@@ -18,4 +18,7 @@ read_vhdl -vhdl2008 rtl/bcd_rate.vhd
 read_vhdl -vhdl2008 rtl/trig_screen.vhd
 read_vhdl -vhdl2008 rtl/oled_ssd1331.vhd
 read_vhdl -vhdl2008 rtl/oled_status.vhd
+read_vhdl -vhdl2008 rtl/vga_pkg.vhd
+read_vhdl -vhdl2008 rtl/vga_clk.vhd
+read_vhdl -vhdl2008 rtl/vga_status.vhd
 read_vhdl -vhdl2008 rtl/top.vhd

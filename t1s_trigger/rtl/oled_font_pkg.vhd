@@ -5,8 +5,8 @@ library ieee;
 use ieee.std_logic_1164.all;
 
 package oled_font_pkg is
-    constant FONT_CHARS : string := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ =-/:.*";
-    constant N_GLYPHS   : natural := 43;
+    constant FONT_CHARS : string := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ =-/:.*+%";
+    constant N_GLYPHS   : natural := 45;
     subtype t_char is natural range 0 to N_GLYPHS - 1;
     type t_glyph is array (0 to 6) of std_logic_vector(4 downto 0);
     type t_font is array (0 to N_GLYPHS - 1) of t_glyph;
@@ -54,7 +54,9 @@ package oled_font_pkg is
         39 => ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),  -- '/'
         40 => ("00000", "00100", "00100", "00000", "00100", "00100", "00000"),  -- ':'
         41 => ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),  -- '.'
-        42 => ("00000", "10101", "01110", "11111", "01110", "10101", "00000")  -- '*'
+        42 => ("00000", "10101", "01110", "11111", "01110", "10101", "00000"),  -- '*'
+        43 => ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),  -- '+'
+        44 => ("11001", "11010", "00010", "00100", "01000", "01011", "10011")  -- '%'
     );
 end package oled_font_pkg;
 
