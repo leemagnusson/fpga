@@ -55,7 +55,13 @@ entity t1s_pcs_rx is
         in_beacon    : out std_logic := '0';   -- level: inside a BEACON
         beacon_end   : out std_logic := '0';   -- pulse: silence after a BEACON
         in_packet    : out std_logic := '0';   -- level: SSD seen, ESD not yet
-        frame_octets : out unsigned(15 downto 0)  -- octets of the last packet (after SFD, incl. FCS)
+        frame_octets : out unsigned(15 downto 0); -- octets of the last packet (after SFD, incl. FCS)
+        -- for the bus view (vga_scope)
+        dbg_state    : out std_logic_vector(3 downto 0);                       -- position of the state in t_state
+        in_data      : out std_logic;                                          -- level: in the data of a packet
+        octet        : out std_logic_vector(7 downto 0) := (others => '0');    -- a data octet ...
+        octet_stb    : out std_logic := '0';                                   -- ... valid for one clock
+        sym_stb      : out std_logic                                           -- a 5B symbol is complete
     );
 end entity t1s_pcs_rx;
 
@@ -80,6 +86,7 @@ architecture rtl of t1s_pcs_rx is
     signal sfd_cnt   : unsigned(3 downto 0) := (others => '0');
     signal dcr       : std_logic_vector(16 downto 0) := (others => '0');
     signal nib_hi    : std_logic := '0';   -- '1': next nibble completes an octet
+    signal nib_lo    : std_logic_vector(3 downto 0) := (others => '0');
     signal octets    : unsigned(15 downto 0) := (others => '0');
     signal crc       : std_logic_vector(31 downto 0) := C_CRC32_INIT;
     signal burst     : std_logic := '0';
@@ -87,6 +94,9 @@ begin
     in_beacon    <= '1' when state = ST_BEACON else '0';
     in_packet    <= '1' when state = ST_PRE or state = ST_SFD or state = ST_DATA or state = ST_ESD else '0';
     frame_octets <= octets;
+    dbg_state <= std_logic_vector(to_unsigned(t_state'pos(state), 4));
+    in_data   <= '1' when state = ST_DATA else '0';
+    sym_stb   <= sym_valid;
 
     process (clk)
         variable sym       : std_logic_vector(4 downto 0);
@@ -111,6 +121,7 @@ begin
             ev_proto_err <= '0';
             ev_hb        <= '0';
             beacon_end   <= '0';
+            octet_stb    <= '0';
             silent_d     <= silent;
 
             -- ---- 5B symbol assembly, LSB first, aligned to the first edge --
@@ -238,6 +249,12 @@ begin
                                 nib_hi <= not nib_hi;
                                 if nib_hi = '1' and octets /= 65535 then
                                     octets <= octets + 1;
+                                end if;
+                                if nib_hi = '1' then                 -- low nibble first on the wire
+                                    octet     <= dnib & nib_lo;
+                                    octet_stb <= '1';
+                                else
+                                    nib_lo <= dnib;
                                 end if;
                             when SK_T => state <= ST_ESD; burst <= '0';
                             when SK_R => state <= ST_ESD; burst <= '1';   -- ESDBRS

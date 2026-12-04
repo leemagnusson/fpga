@@ -15,14 +15,16 @@
 --     provided the last sampled bit was recessive (the rule a CAN controller
 --     uses to pick its synchronisation edges). A real controller limits the
 --     correction to its jump width; a monitor has no reason to
---   * the bit is sampled when ph reaches the sample point. Both sample points
---     are the monitor's own and need not match the bus configuration:
---       - nominal, early (65 %): the BRS bit is cut short at the transmitter's
---         sample point, so it has to be read before that
---       - data phase, late (84 %): the tap receivers switch near 0.1 V, far
---         below a CAN transceiver's 0.7 V, so they see the bus let go of a
---         dominant bit 40 to 80 ns late and a lone recessive bit shrinks to
---         the last third of its 125 ns. Dominant edges are driven and on time
+--   * nominal rate: the bit is sampled when ph reaches the sample point. It
+--     is the monitor's own and need not match the bus configuration. It is
+--     early (65 %): the BRS bit is cut short at the transmitter's sample
+--     point, so it has to be read before that
+--   * data phase: no sample point. The tap receivers switch near 0.1 V, far
+--     below a CAN transceiver's 0.7 V, so they see the bus let go of a
+--     dominant bit late: 65 ns with one node, 100 ns with another (measured),
+--     which leaves 20 to 30 ns of a lone 125 ns recessive bit. Dominant edges
+--     are driven and on time. So the bit is recessive if the bus was seen
+--     recessive at any time in it, and dominant otherwise
 --   * a recessive BRS bit is shorter than a nominal bit: the transmitter
 --     switches rate at its own sample point. Its length is not known up
 --     front, so it is measured: the ESI bit after it is normally dominant and
@@ -62,7 +64,6 @@ entity canfd_rx is
         NBT : positive := 200;   -- nominal bit time in half clocks: 1 Mbit/s
         NSP : positive := 130;   -- nominal sample point: 65 % (see above)
         DBT : positive := 25;    -- data-phase bit time: 8 Mbit/s
-        DSP : positive := 21;    -- data-phase sample point: 84 % (see above)
         BRS_INIT : positive := 190  -- BRS bit length until one is measured. Long on purpose: an edge that
                                 -- comes sooner is simply taken, one that comes later is a misread
     );
@@ -90,7 +91,18 @@ entity canfd_rx is
         ide          : out std_logic := '0';
         fdf          : out std_logic := '0';
         brs          : out std_logic := '0';
-        dlc          : out std_logic_vector(3 downto 0) := (others => '0')
+        dlc          : out std_logic_vector(3 downto 0) := (others => '0');
+        -- for the bus view (vga_scope)
+        dbg_state    : out std_logic_vector(4 downto 0);                       -- position of the state in t_st
+        in_data      : out std_logic;                                          -- level: in the data field
+        rx_byte      : out std_logic_vector(7 downto 0) := (others => '0');    -- a data byte ...
+        rx_byte_stb  : out std_logic := '0';                                   -- ... valid for one clock
+        bit_stb      : out std_logic;                                          -- a bit was sampled
+        bit_stuff    : out std_logic;                                          -- and it is a stuff bit
+        fld          : out std_logic;                                          -- level: in the identifier or the CRC
+        fld_val      : out std_logic_vector(31 downto 0) := (others => '0');   -- that field, hex digits from the left ...
+        fld_nd       : out std_logic_vector(3 downto 0) := (others => '0');    -- ... this many of them ...
+        fld_stb      : out std_logic := '0'                                    -- ... valid for one clock
     );
 end entity canfd_rx;
 
@@ -104,6 +116,10 @@ architecture rtl of canfd_rx is
 
     -- input: two-stage synchroniser, then a two-sample agreement filter (drops glitches under 20 ns)
     signal s0, s1, f, f_d : std_logic := '1';
+    signal s2       : std_logic := '1';       -- the unfiltered level, in step with f
+    -- data phase: the bit is recessive if the bus was seen recessive at any time in it
+    signal rec      : std_logic := '0';       -- seen recessive in this bit
+    signal pend     : std_logic := '0';       -- the bit time is over, decide in this clock
 
     -- bit timing
     signal ph       : unsigned(8 downto 0) := (others => '0');
@@ -136,6 +152,8 @@ architecture rtl of canfd_rx is
     signal acked    : std_logic := '0';
     signal ack2     : std_logic := '0';
     signal rec_cnt  : unsigned(3 downto 0) := (others => '0');
+    signal byte_sh  : std_logic_vector(6 downto 0) := (others => '0');
+    signal crc_sh   : std_logic_vector(19 downto 0) := (others => '0');   -- the CRC as received
 
     signal c15 : std_logic_vector(14 downto 0) := (others => '0');
     signal c17 : std_logic_vector(16 downto 0) := (others => '0');
@@ -169,7 +187,7 @@ architecture rtl of canfd_rx is
         end case;
     end function;
 begin
-    assert DSP + 4 <= DBT and NSP + 4 <= NBT and BRS_INIT > NSP + 4 and BRS_INIT <= NBT
+    assert NSP + 4 <= NBT and BRS_INIT > NSP + 4 and BRS_INIT <= NBT
         report "canfd_rx: the sample point must leave at least two clocks to the end of the bit" severity failure;
 
     busy       <= '0' when state = ST_INTEG or state = ST_IDLE else '1';
@@ -179,6 +197,11 @@ begin
     fdf <= fdf_r;
     brs <= brs_r;
     dlc <= dlc_r;
+    dbg_state <= std_logic_vector(to_unsigned(t_st'pos(state), 5));
+    in_data   <= '1' when state = ST_DATA else '0';
+    bit_stb   <= smp_r when state /= ST_IDLE and state /= ST_INTEG else '0';
+    bit_stuff <= expect_stuff or fsb_next;
+    fld       <= '1' when state = ST_ID or state = ST_IDX or state = ST_CRC or state = ST_FCRC else '0';
 
     process (clk)
         variable p        : natural range 0 to 511;
@@ -197,6 +220,8 @@ begin
         variable sc       : std_logic_vector(3 downto 0);
         variable to_crc   : boolean;                       -- the data field (or the DLC, if empty) just ended
         variable err      : boolean;
+        variable early    : boolean;                       -- a falling edge ends a bit that is not decided yet
+        variable wrapped  : boolean;
 
         procedure fail is
         begin
@@ -207,17 +232,24 @@ begin
             ev_sof <= '0'; ev_arb <= '0'; ev_fdf <= '0'; ev_brs <= '0'; ev_esi <= '0';
             ev_ack <= '0'; ev_nak <= '0'; ev_ok <= '0'; ev_ovl <= '0';
             ev_crc_err <= '0'; ev_stuff_err <= '0'; ev_form_err <= '0';
+            rx_byte_stb <= '0';
+            fld_stb <= '0';
 
             s0 <= rxd; s1 <= s0;
             if s1 = s0 then f <= s1; end if;
+            s2   <= s1;
             f_d  <= f;
             fall := f_d and not f;
 
             -- ---- bit timing ----------------------------------------------------
-            if fast = '1' then bt := DBT; sp := DSP; else bt := NBT; sp := NSP; end if;
+            if fast = '1' then bt := DBT; else bt := NBT; end if;
+            sp := NSP;
             if brs_wait = '1' then bt := to_integer(brs_len); end if;
             p := to_integer(ph) + 2;
-            if fall = '1' and (state = ST_IDLE or state = ST_INTEG or last_smp = '1') then
+            early   := false;
+            wrapped := false;
+            if fall = '1' and (state = ST_IDLE or state = ST_INTEG or last_smp = '1' or fast = '1') then
+                early := fast = '1' and (pend = '1' or to_integer(ph) >= DBT / 2);
                 -- the edge that ends a recessive BRS bit: note how long the bit was. ph is the
                 -- time from the start of the bit to the edge (which is seen one clock late)
                 if brs_meas = '1' then
@@ -232,6 +264,7 @@ begin
                 brs_wait <= '0';
             elsif p >= bt then
                 p := p - bt;
+                wrapped := true;
                 sampled <= '0';
                 if brs_wait = '1' then fast <= '1'; end if;
                 brs_wait <= '0';
@@ -242,11 +275,32 @@ begin
             -- the sample is registered here and decoded in the next clock, which keeps the bit
             -- counter and the frame logic out of each other's timing paths
             smp_r <= '0';
-            if sampled = '0' and p >= sp and fall = '0' then
-                smp_r    <= '1';
-                b_r      <= f;
-                sampled  <= '1';
-                last_smp <= f;
+            if fast = '1' then
+                -- Data phase. The tap sees the bus let go of a dominant bit so late that a lone
+                -- recessive bit can be down to its last 20 ns, too little for a sample point.
+                -- Dominant edges are on time, so a recessive level anywhere in the bit means a
+                -- recessive bit. The bit is decided one clock after its end (a late release
+                -- never comes that soon after a boundary), or by the edge that starts the next.
+                if fall = '1' then
+                    if early then
+                        smp_r <= '1'; b_r <= '1'; last_smp <= '1';
+                    end if;
+                    rec <= '0'; pend <= '0';
+                elsif pend = '1' then
+                    smp_r <= '1'; b_r <= rec or s2; last_smp <= rec or s2;
+                    rec <= '0'; pend <= '0';
+                else
+                    rec <= rec or s2;
+                    if wrapped then pend <= '1'; end if;
+                end if;
+            else
+                rec <= '0'; pend <= '0';
+                if sampled = '0' and p >= sp and fall = '0' then
+                    smp_r    <= '1';
+                    b_r      <= f;
+                    sampled  <= '1';
+                    last_smp <= f;
+                end if;
             end if;
             smp := smp_r = '1';
             b   := b_r;
@@ -343,7 +397,14 @@ begin
 
                         when ST_ID =>
                             id_r(18 + to_integer(cnt(3 downto 0))) <= b;
-                            if cnt = 0 then state <= ST_RTR; else cnt <= cnt - 1; end if;
+                            if cnt = 0 then
+                                state   <= ST_RTR;
+                                fld_val <= '0' & id_r(28 downto 19) & b & x"00000";
+                                fld_nd  <= x"3";
+                                fld_stb <= '1';
+                            else
+                                cnt <= cnt - 1;
+                            end if;
 
                         when ST_RTR =>                      -- RTR (classic), RRS (FD) or SRR (extended)
                             rtr_r <= b;
@@ -360,7 +421,14 @@ begin
 
                         when ST_IDX =>
                             id_r(to_integer(cnt(4 downto 0))) <= b;
-                            if cnt = 0 then state <= ST_RTRX; else cnt <= cnt - 1; end if;
+                            if cnt = 0 then
+                                state   <= ST_RTRX;
+                                fld_val <= "000" & id_r(28 downto 1) & b;
+                                fld_nd  <= x"8";
+                                fld_stb <= '1';
+                            else
+                                cnt <= cnt - 1;
+                            end if;
 
                         when ST_RTRX =>
                             rtr_r <= b;
@@ -429,10 +497,19 @@ begin
                             end if;
 
                         when ST_DATA =>
+                            byte_sh <= byte_sh(5 downto 0) & b;
+                            if cnt(2 downto 0) = 0 then
+                                rx_byte     <= byte_sh & b;
+                                rx_byte_stb <= '1';
+                            end if;
                             if cnt = 0 then to_crc := true; else cnt <= cnt - 1; end if;
 
                         when ST_CRC =>
+                            crc_sh <= crc_sh(18 downto 0) & b;
                             if cnt = 0 then
+                                fld_val <= '0' & crc_sh(13 downto 0) & b & x"0000";
+                                fld_nd  <= x"4";
+                                fld_stb <= '1';
                                 stuff_dyn <= '0';           -- a stuff bit still owed after the last CRC bit is taken above
                                 state     <= ST_CDEL;
                                 if n15 = (n15'range => '0') then
@@ -459,7 +536,16 @@ begin
                             end if;
 
                         when ST_FCRC =>
+                            crc_sh <= crc_sh(18 downto 0) & b;
                             if cnt = 0 then
+                                if long_crc = '1' then
+                                    fld_val <= "000" & crc_sh(19 downto 0) & b & x"00";
+                                    fld_nd  <= x"6";
+                                else
+                                    fld_val <= "000" & crc_sh(15 downto 0) & b & x"000";
+                                    fld_nd  <= x"5";
+                                end if;
+                                fld_stb <= '1';
                                 state <= ST_CDEL;
                                 g := stuff_cnt xor ('0' & stuff_cnt(2 downto 1));
                                 if ((long_crc = '1' and n21 = (n21'range => '0')) or
@@ -477,8 +563,9 @@ begin
                             if fast = '1' then
                                 fast <= '0';
                                 -- the delimiter is DBT + NBT - brs_len long; carry on at the nominal
-                                -- rate from the matching position (+2: one clock after the sample)
-                                p := DSP + 2 + to_integer(brs_len) - DBT;
+                                -- rate from the matching position (p is how far past DBT it is now)
+                                p := p + to_integer(brs_len);
+                                sampled <= '1';
                             end if;
                             if b = '0' then
                                 ev_form_err <= '1';

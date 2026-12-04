@@ -134,7 +134,7 @@ begin
             fdf => c_fdf, brs => c_brs, dlc => c_dlc);
 
     dut_top : entity work.top
-        generic map (G_SIM => true)
+        generic map (G_SIM => true, G_VMODE => 0)
         port map (
             clk => clk, sw => sw, led => led,
             btnC => '0', btnU => '0', btnD => '0', btnL => '0', btnR => '0',

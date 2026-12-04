@@ -1,5 +1,6 @@
 sim/oled_frame.ppm
 sim/vga_frame.ppm
+sim/rally_frame.ppm
 sim/*.ghw
 sim/*.vcd
 sim/*.svg

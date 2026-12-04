@@ -82,7 +82,7 @@ begin
             plca_synced => plca_synced, tx_id => tx_id, frame_octets => frame_octets);
 
     dut_top : entity work.top
-        generic map (G_SIM => true)
+        generic map (G_SIM => true, G_VMODE => 0)
         port map (
             clk => clk, sw => sw, led => led,
             btnC => '0', btnU => '0', btnD => '0', btnL => '0', btnR => '0',
