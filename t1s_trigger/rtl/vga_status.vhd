@@ -18,6 +18,8 @@
 --             BUS LOAD  TOP=100%            share of the time the bus is busy
 --             WORST SQI+  TOP=31            worst SQI+ of the column's 0.1 s (T1S), or
 --             FRAME STARTS/S                frame starts on the scale of the first graph (CAN)
+--   bus view  BUS AT THE LAST TRIGGER       waveform, decoder states and data bytes around
+--                                           the last TRIG0 hit (vga_scope)
 --
 -- The text is a grid of 6 x 8 font-pixel cells, scaled by the mode's font
 -- scale. The graphs share what is left of the screen equally; each starts
@@ -39,7 +41,7 @@
 -- new column; 64 pixel clocks later the pixel domain copies them.
 --
 -- Pixel pipeline: counters -> ROM / graph memory -> value select -> character
--- -> glyph row -> colour, five clocks; the sync pulses are delayed to match.
+-- -> glyph row -> colour -> pad register, six clocks; the sync pulses are delayed to match.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -72,6 +74,26 @@ entity vga_status is
         faster      : in  std_logic := '0';               -- one-clock pulses: scroll speed
         slower      : in  std_logic := '0';
         hold        : in  std_logic := '0';               -- level: stop taking columns
+        -- bus view (see vga_scope): the line, what the decoder makes of it, the trigger
+        sc_rx       : in  std_logic := '1';
+        sc_rxn      : in  std_logic := '1';
+        sc_state    : in  std_logic_vector(4 downto 0) := (others => '0');
+        sc_in_data  : in  std_logic := '0';
+        sc_byte     : in  std_logic_vector(7 downto 0) := (others => '0');
+        sc_byte_stb : in  std_logic := '0';
+        sc_in_fld   : in  std_logic := '0';                    -- a longer field (CAN identifier, CRC):
+        sc_fld_val  : in  std_logic_vector(31 downto 0) := (others => '0');   -- hex digits from the left,
+        sc_fld_nd   : in  std_logic_vector(3 downto 0) := (others => '0');    -- this many
+        sc_fld_stb  : in  std_logic := '0';
+        sc_tick     : in  std_logic := '0';
+        sc_tick_red : in  std_logic := '0';
+        sc_trig     : in  std_logic := '0';
+        -- something else may take over the whole picture (the game in vga_rally)
+        px_x        : out unsigned(11 downto 0);          -- the pixel being worked on ...
+        px_y        : out unsigned(11 downto 0);
+        px_frame    : out std_logic;                      -- ... and a pulse per frame, in the vertical blanking
+        ovl_on      : in  std_logic := '0';               -- show ovl_rgb instead
+        ovl_rgb     : in  std_logic_vector(11 downto 0) := (others => '0');   -- five clocks after px_x / px_y
         -- video
         pclk        : in  std_logic;
         vga_r, vga_g, vga_b : out std_logic_vector(3 downto 0) := (others => '0');
@@ -100,7 +122,9 @@ architecture rtl of vga_status is
     constant TC     : natural := imin(H_ACT / CW, 128);  -- text columns
     constant TOP_ROWS : natural := 6;
     constant GY0    : natural := TOP_ROWS * CHP;         -- first line of the graphs
-    constant GP     : natural := (V_ACT - GY0) / 4;      -- lines per graph, title row included
+    constant SC_COL_CLKS : natural := 3;                 -- bus view: clocks per pixel
+    constant SC_H   : natural := CHP + sc_body_h(S);     -- lines of the bus view, title row included
+    constant GP     : natural := (V_ACT - GY0 - SC_H) / 4;   -- lines per graph, title row included
     constant GH     : natural := GP - CHP - 2 * S;       -- lines of the plot itself
     constant AW     : natural := 11;                     -- graph memory: 2048 columns
 
@@ -374,6 +398,9 @@ architecture rtl of vga_status is
                     r(b + row * 128 + 20 + i) := cell(0, K_SCALE, 0, i, C_AMBER, NO_ENT);
                 end loop;
             end if;
+            row := TOP_ROWS + 4;
+            put(r, b, row, 0, "BUS AT THE LAST TRIGGER", C_WHITE);
+            put(r, b, row, 25, integer'image(SC_COL_CLKS * (1_000_000_000 / CLK_HZ)) & " NS PER PIXEL", C_GREY);
         end loop;
         return r;
     end function;
@@ -468,14 +495,21 @@ architecture rtl of vga_status is
 
     -- per-line graph state, worked out in the horizontal blanking for the next line
     signal g_on   : std_logic := '0';
-    signal g_idx  : natural range 0 to 3 := 0;
-    signal g_ly   : natural range 0 to GP - 1 := 0;
+    signal g_idx  : natural range 0 to 4 := 0;                  -- 0..3 the graphs, 4 the bus view
+    signal g_ly   : natural range 0 to imax(GP, SC_H) - 1 := 0;
     signal n_plot, n_first, n_grid : std_logic := '0';
     signal kidx   : natural range 0 to 127 := 0;
     signal kv, kt : unsigned(39 downto 0) := (others => '0');
     signal acc    : unsigned(39 downto 0) := (others => '0');   -- threshold of the line, 20 fraction bits
     signal ln_plot, ln_grid : std_logic := '0';
     signal ln_g   : natural range 0 to 3 := 0;
+    signal ln_sc  : std_logic := '0';                           -- the line is in the body of the bus view
+    signal ln_sly : unsigned(7 downto 0) := (others => '0');
+    signal hc_u   : unsigned(11 downto 0);
+    signal eol_s  : std_logic;
+    signal frame_start : std_logic := '0';
+    signal sc_rgb : t_rgb;
+    signal sc_on, sc_lab : std_logic;
 
     -- scale selection
     signal m0, m1   : unsigned(15 downto 0) := (others => '0');  -- largest value on screen
@@ -497,7 +531,8 @@ architecture rtl of vga_status is
     signal gval_3 : unsigned(19 downto 0) := (others => '0');
     signal mark_3, mark_4, lit_4 : std_logic := '0';
     signal glyph_4 : std_logic_vector(4 downto 0) := (others => '0');
-    signal rgb    : t_rgb := (others => '0');
+    signal rgb, rgb_5 : t_rgb := (others => '0');
+    signal de_5, hs_5, vs_5 : std_logic := '0';
 
     function first_digit(v : std_logic_vector(19 downto 0)) return unsigned is
     begin
@@ -506,10 +541,18 @@ architecture rtl of vga_status is
         end loop;
         return to_unsigned(0, 3);
     end function;
+    signal sc_in, sc_stb : std_logic;
+    signal sc_val   : std_logic_vector(31 downto 0);
+    signal sc_nd    : std_logic_vector(3 downto 0);
 begin
+    -- what the bus view prints in its lower band: data bytes, and longer fields
+    sc_in  <= sc_in_data or sc_in_fld;
+    sc_stb <= sc_byte_stb or sc_fld_stb;
+    sc_val <= sc_fld_val when sc_fld_stb = '1' else sc_byte & x"000000";
+    sc_nd  <= sc_fld_nd  when sc_fld_stb = '1' else x"2";
     assert DEF_SPEED < N_SPD report "vga_status: no such scroll speed" severity failure;
     assert H_ACT <= 2**AW report "vga_status: the graph memory is narrower than the screen" severity failure;
-    assert GH >= 16 and GH < 4096 and GY0 + 4 * GP <= V_ACT report "vga_status: the graphs do not fit" severity failure;
+    assert GH >= 16 and GH < 4096 and GY0 + 4 * GP + SC_H <= V_ACT report "vga_status: the graphs do not fit" severity failure;
     assert M.h_fp + M.h_sync + M.h_bp >= 16 and H_ACT >= 256 report "vga_status: line too short" severity failure;
     assert ch('0') = 0 and ch('9') = 9 and ch('F') = 15
         report "font order changed: digits must be codes 0..15" severity failure;
@@ -707,16 +750,16 @@ begin
                 elsif vc = GY0 - 1 then
                     g_on <= '1'; g_idx <= 0; g_ly <= 0;
                 elsif g_on = '1' then
-                    if g_ly = GP - 1 then
+                    if (g_idx /= 4 and g_ly = GP - 1) or (g_idx = 4 and g_ly = SC_H - 1) then
                         g_ly <= 0;
-                        if g_idx = 3 then g_on <= '0'; else g_idx <= g_idx + 1; end if;
+                        if g_idx = 4 then g_on <= '0'; else g_idx <= g_idx + 1; end if;
                     else
                         g_ly <= g_ly + 1;
                     end if;
                 end if;
             end if;
             if hc = H_ACT + 9 then
-                if g_on = '1' and g_ly >= CHP and g_ly < CHP + GH then n_plot <= '1'; else n_plot <= '0'; end if;
+                if g_on = '1' and g_idx /= 4 and g_ly >= CHP and g_ly < CHP + GH then n_plot <= '1'; else n_plot <= '0'; end if;
                 if g_ly = CHP then n_first <= '1'; else n_first <= '0'; end if;
                 if g_ly = CHP + GH / 4 or g_ly = CHP + GH / 2 or g_ly = CHP + (3 * GH) / 4 or g_ly = CHP + GH - 1 then
                     n_grid <= '1';
@@ -727,6 +770,7 @@ begin
                     when 0 => kidx <= s_speed * 16 + sc0;
                     when 1 => kidx <= s_speed * 16 + sc1;
                     when 2 => kidx <= s_speed * 16 + 13;
+                    when 4 => null;
                     when others =>
                         if s_can = '1' then kidx <= s_speed * 16 + sc0; else kidx <= s_speed * 16 + 14; end if;
                 end case;
@@ -739,8 +783,11 @@ begin
                 if n_first = '1' then acc <= kt; else acc <= acc - kv; end if;
                 ln_plot <= n_plot;
                 ln_grid <= n_plot and n_grid;
-                ln_g    <= g_idx;
+                if g_idx /= 4 then ln_g <= g_idx; end if;
+                if g_on = '1' and g_idx = 4 and g_ly >= CHP then ln_sc <= '1'; else ln_sc <= '0'; end if;
+                ln_sly <= to_unsigned((g_ly - CHP) mod 256, 8);
             end if;
+            if vc = V_ACT and hc = 0 then frame_start <= '1'; else frame_start <= '0'; end if;
 
             -- largest rate on screen (read off one graph line), then the scale that holds it
             if vc = GY0 and de_2 = '1' then
@@ -861,16 +908,39 @@ begin
                     elsif ln_grid = '1' or mark_4 = '1' then p := RGB_GRID;
                     else p := RGB_PLOT;
                     end if;
+                elsif ln_sc = '1' then
+                    if sc_lab = '1' then p := PALETTE(C_WHITE);
+                    elsif sc_on = '1' then p := sc_rgb;
+                    end if;
                 end if;
             end if;
-            rgb <= p;
+            rgb_5 <= p;
+            de_5 <= de_4; hs_5 <= hs_4; vs_5 <= vs_4;
+
+            -- stage 6: the pad registers; an overlay (the game) replaces the whole picture
+            if ovl_on = '1' and de_5 = '1' then rgb <= ovl_rgb; else rgb <= rgb_5; end if;
             if M.sync_pos then
-                vga_hs <= hs_4; vga_vs <= vs_4;
+                vga_hs <= hs_5; vga_vs <= vs_5;
             else
-                vga_hs <= not hs_4; vga_vs <= not vs_4;
+                vga_hs <= not hs_5; vga_vs <= not vs_5;
             end if;
         end if;
     end process;
+
+    -- ---- bus view ------------------------------------------------------------------
+    hc_u  <= to_unsigned(hc, 12);
+    px_x  <= hc_u;
+    px_y  <= to_unsigned(vc, 12);
+    px_frame <= frame_start;
+    eol_s <= '1' when hc = H_TOT - 1 else '0';
+    u_scope : entity work.vga_scope
+        generic map (H_ACT => H_ACT, SCALE => S, COL_CLKS => SC_COL_CLKS)
+        port map (
+            clk => clk, rx_i => sc_rx, rxn_i => sc_rxn, mode_can => mode_can,
+            state => sc_state, in_data => sc_in, val => sc_val, nd => sc_nd, val_stb => sc_stb,
+            tick => sc_tick, tick_red => sc_tick_red, trig => sc_trig,
+            pclk => pclk, frame_start => frame_start, eol => eol_s, hc => hc_u,
+            line_on => ln_sc, ly => ln_sly, rgb => sc_rgb, on_o => sc_on, lab => sc_lab);
 
     vga_r <= rgb(11 downto 8);
     vga_g <= rgb(7 downto 4);

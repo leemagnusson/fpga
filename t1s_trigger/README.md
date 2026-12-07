@@ -146,6 +146,27 @@ header, the names and the fourth graph follow the autodetect.
 | WORST SQI+ (T1S) | worst SQI+ in the column's time; nothing when no transmission | 0 to 31 |
 | FRAME STARTS/S (CAN) | frame starts, on the scale of the first graph, so the gap to it is the frames that failed | as the first graph |
 
+Below the graphs is the **bus view**: what was on the bus around the last
+TRIG0 hit, as a logic analyser would show it. The trigger is the yellow line
+in the middle of the screen.
+
+| Row | Shows |
+|-----|-------|
+| waveform | the line at three levels: positive, idle, negative (CAN only uses idle and one other) |
+| ticks | one per decoded bit (CAN; a stuff bit in red) or 5B symbol (T1S) |
+| states | what the decoder took each stretch for, as a coloured band, with its three-letter name where the band is wide enough (`SOF ID RTR IDE FDF RES BRS DAT CRC ACK EOF` on CAN, `SYN SSD PRE SFD DAT ESD` on T1S) |
+| bytes | the data bytes in hex, each in a box under the bits it came from. On CAN also the identifier (3 digits; all 29 bits as 8 digits after the extension) and the CRC as received (4, 5 or 6 digits for CRC15, 17, 21) |
+
+One pixel is 30 ns. That is the coarsest step at which a byte of either bus
+(1 µs on CAN FD at 8 Mbit/s, 0.8 µs on T1S) is still wide enough for two hex
+digits, and one bit at 1 Mbit/s for a state name; on 1920 pixels it shows
+28.8 µs either side of the trigger. At that scale single T1S line cells
+(40 ns) merge into a band; the states and bytes are what to read there. A
+new capture is taken whenever one is on screen and the next trigger comes,
+so the view can change every frame; without triggers it keeps the last one.
+The states lag the wire by the decoder's own delay (on CAN a bit is known at
+its sample point). `rtl/vga_scope.vhd`.
+
 **Scroll speed.** BTNR makes the graphs scroll faster, BTNL slower. Scrolling
 is locked to the video frames: a new column every 1, 2, 3, 6, 12, 30 or 60
 frames. At the fastest setting (the power-up default) the graphs move one
@@ -194,6 +215,18 @@ on the 100 MHz clock; the pixel clock (a second MMCM, `rtl/vga_clk.vhd`) ends
 a column in the vertical blanking and picks the counts up through holding
 registers, so a frame is never drawn with a half-updated picture.
 
+### Easter egg
+
+All 16 switches up, and a motor on the bus sending its `MotorStatus` message
+more than 60 times a second: the screen turns into *Joint Rally*, a
+bat-and-ball game. The motor's `joint_position` moves the left bat (half a
+radian either way from where the joint was when the game started is the full
+travel). One motor plays the machine; the second motor heard from takes the
+right bat. First to nine. A switch down, or the motors stopping, brings the
+status screen back. Works on CAN FD (identifier 0x180 + node, 64 bytes) and
+on 10BASE-T1S (the same 64 bytes from octet 24, packet type 0x0180 + node).
+All of it is in `rtl/vga_rally.vhd`; `sim/tb_rally.vhd` plays it.
+
 ## Trigger timing
 
 Events are recognised when the symbol that defines them is complete, so the
@@ -228,17 +261,20 @@ In CAN mode LED10 blinks once every two seconds and the OLED header shows
 **Decoder** (`rtl/canfd_rx.vhd`). Passive: it never drives the bus and never
 acknowledges. Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
 without bit-rate switching, 1 Mbit/s nominal and 8 Mbit/s in the data phase
-(generics `NBT`, `NSP`, `DBT`, `DSP`, in 5 ns steps). It follows the
+(generics `NBT`, `NSP`, `DBT`, in 5 ns steps). It follows the
 transmitter by restarting its bit on every recessive-to-dominant edge, removes
 stuff bits, checks the fixed stuff bits and the stuff count of FD frames, and
 checks CRC15 / CRC17 / CRC21.
 
-Its sample points are its own and do not have to match the bus settings:
+Its bit timing is its own and does not have to match the bus settings:
 
 - Nominal: 65 %. The BRS bit is cut short at the transmitter's sample point
   (a 75 % node ends it after 0.79 µs), so it must be read before that.
-- Data phase: 84 %. The tap sees a dominant bit end late (see the limits
-  below), so a lone recessive bit only shows in the last part of its 125 ns.
+- Data phase: no sample point. The tap sees a dominant bit end late (see the
+  limits below): 65 ns with one node and 100 ns with another were measured,
+  which leaves only the last 20 to 30 ns of a lone 125 ns recessive bit.
+  Dominant edges are on time, so a bit counts as recessive if the bus was
+  seen recessive at any time in it.
 - The length of the BRS bit depends on the transmitter's sample points. The
   decoder measures it on the edge into the (normally dominant) ESI bit and
   uses the last measurement for the CRC delimiter and for frames whose ESI
@@ -389,7 +425,7 @@ transmissions, DME violations, heartbeat and the switch gating and pulse
 widths. `sim/tb_oled.vhd` checks the OLED power-up sequence and the rendered
 frame, `sim/tb_seg7.vhd` the decimal seven-segment digits. `sim/tb_vga.vhd`
 follows one VGA frame pixel by pixel (sync timing, text colours, each graph
-drawn) and writes it to `sim/vga_frame.ppm`; `-gMODE=n` and `-gCAN=true`
+drawn) and writes it to `sim/vga_frame.ppm`, with made-up bus traffic for the bus view; `-gMODE=n` and `-gCAN=true`
 render the other modes and the CAN screen, `-gREAL_FRAMES=n` checks the
 once-per-frame column timing (the other runs take a column per line to fill
 the graphs quickly). All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
