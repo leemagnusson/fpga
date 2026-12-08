@@ -6,9 +6,10 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use std.textio.all;
 use std.env.finish;
+use ieee.math_real.all;
 
 entity tb_vterm is
-    generic (PPM_FILE : string := ""; PLOT : boolean := false);
+    generic (PPM_FILE : string := ""; PLOT : boolean := false; SPEC : boolean := false);
 end entity tb_vterm;
 
 architecture sim of tb_vterm is
@@ -53,6 +54,9 @@ architecture sim of tb_vterm is
     signal pstats   : std_logic_vector(383 downto 0);
     signal smp      : std_logic_vector(127 downto 0) := (others => '0');
     signal smp_stb  : std_logic := '0';
+    signal pspec    : std_logic;
+    signal pkdec    : unsigned(15 downto 0);
+    signal ppeaks   : std_logic_vector(39 downto 0);
 begin
     clk  <= not clk after 5 ns;
     pclk <= not pclk after 20 ns;
@@ -68,12 +72,14 @@ begin
                   tx_go => tx_go, tx_id => open, tx_dlc => open, tx_addr => (others => '0'), tx_data => open,
                   tx_done => tx_done, tx_ok => '1', ack_en => open, dvorak => open,
                   plot_on => plot_on, plot_clr => plot_clr, smp => open, smp_stb => open,
-                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats);
+                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats,
+                  spec => pspec, kdec => pkdec, peaks => ppeaks);
 
     -- the plot, fed with made-up samples (the terminal's own come from the bus)
     u_plot : entity work.vga_plot
         generic map (H_ACT => H_ACT, V_ACT => V_ACT, H_TOT => H_TOT, ROWS => ROWS)
-        port map (clk => clk, clear => plot_clr, smp => smp, smp_stb => smp_stb,
+        port map (clk => clk, clear => plot_clr, spec => pspec, kdec => pkdec, peaks => ppeaks,
+                  smp => smp, smp_stb => smp_stb,
                   lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, stats => pstats,
                   pclk => pclk, px_x => px_x, px_y => px_y, px_frame => px_frame, rgb => prgb, area => parea);
     rgb <= prgb when plot_on = '1' and parea = '1' else trgb;
@@ -131,6 +137,30 @@ begin
             end loop;
             wait for 30 ms;                         -- (the labels are redone four times a "second")
         end if;
+        if SPEC then
+            -- 1200 samples at "100 a second": a tone in bin 64 (6.25 Hz) on an offset, two tones in bins
+            -- 8 and 200 a hundred times apart, a slow tone (bin 3) with a ramp, a step
+            typ(character'val(13) & "/f" & character'val(13));
+            for i in 0 to 1199 loop
+                wait until rising_edge(clk);
+                smp( 31 downto  0) <= f32(5.0 + 0.3 * sin(MATH_2_PI * 64.0 * real(i) / 1024.0));
+                smp( 63 downto 32) <= f32(2.0 * sin(MATH_2_PI * 8.0 * real(i) / 1024.0) + 0.02 * sin(MATH_2_PI * 200.0 * real(i) / 1024.0));
+                smp( 95 downto 64) <= f32(40.0 * sin(MATH_2_PI * 3.0 * real(i) / 1024.0) + real(i) * 0.001);
+                if i < 900 then smp(127 downto 96) <= f32(0.0); else smp(127 downto 96) <= f32(1.0); end if;
+                smp_stb <= '1';
+                wait until rising_edge(clk);
+                smp_stb <= '0';
+                wait for 120 us;
+            end loop;
+            wait for 30 ms;
+            report "peak bins " & integer'image(to_integer(unsigned(ppeaks(9 downto 0)))) & " "
+                   & integer'image(to_integer(unsigned(ppeaks(19 downto 10)))) & " "
+                   & integer'image(to_integer(unsigned(ppeaks(29 downto 20)))) & " "
+                   & integer'image(to_integer(unsigned(ppeaks(39 downto 30))));
+            assert unsigned(ppeaks(9 downto 0)) = 64 report "tone in bin 64 not found" severity failure;
+            assert unsigned(ppeaks(19 downto 10)) = 8 report "tone in bin 8 not found" severity failure;
+            assert unsigned(ppeaks(29 downto 20)) = 3 report "tone in bin 3 not found" severity failure;
+        end if;
         typed <= true;
         wait;
     end process;
@@ -183,7 +213,9 @@ begin
         report "pixels " & integer'image(n_pix) & ", text " & integer'image(n_text) & ", cursor " & integer'image(n_curs);
         assert n_pix = H_ACT * V_ACT report "wrong number of pixels" severity failure;
         report "trace pixels " & integer'image(n_tr(0)) & " " & integer'image(n_tr(1)) & " " & integer'image(n_tr(2)) & " " & integer'image(n_tr(3));
-        if PLOT then
+        if SPEC then
+            assert n_tr(0) >= 600 and n_tr(1) >= 600 and n_tr(2) >= 600 and n_tr(3) >= 600 report "spectrum traces" severity failure;
+        elsif PLOT then
             -- 640 columns of each trace, and the square wave's edges on top of that
             assert n_tr(0) >= 600 and n_tr(0) < 1500 report "ramp trace" severity failure;
             assert n_tr(1) >= 600 + 10 * 60 report "square wave trace" severity failure;

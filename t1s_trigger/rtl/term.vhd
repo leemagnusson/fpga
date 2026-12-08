@@ -20,6 +20,8 @@
 --   /g                  graph: joint position, current, velocity and torque of the node as scrolling
 --                       plots over the upper part of the screen, one sample per column; again to stop
 --   /g 20               the same at 20 samples a second (1, 2, 5, 10 ... 1000; 100 to begin with)
+--   /f                  the graph as spectra: the last 1024 samples of each strip on log-log axes
+--                       (sample rate / 1024 to half the sample rate, 96 dB); again for time
 --   /k                  keyboard layout: Dvorak (the default) / QWERTY
 --   /b                  bus counts: frame starts, good, errors, no acknowledge, acknowledges given,
 --                       and why the last send failed
@@ -105,6 +107,9 @@ entity term is
         lab_addr : out std_logic_vector(7 downto 0) := (others => '0');
         lab_data : out std_logic_vector(7 downto 0) := (others => '0');
         pstats   : in  std_logic_vector(383 downto 0) := (others => '0');   -- per strip: last, lowest, highest
+        spec     : out std_logic;                        -- the plot shows spectra
+        kdec     : out unsigned(15 downto 0);            -- lowest decade of frequency in bins, 6 fraction bits
+        peaks    : in  std_logic_vector(39 downto 0) := (others => '0');    -- per strip: the strongest bin
         -- eight numbers for /b, printed in hex
         stats    : in  std_logic_vector(255 downto 0) := (others => '0');
         keylog   : out std_logic_vector(63 downto 0)     -- the last eight keys taken, newest in the low byte
@@ -126,6 +131,7 @@ architecture rtl of term is
         "/c /p /v /t x   current A / position rad / velocity rad/s / torque Nm" & LF &
         "/a          acknowledge frames on/off" & LF &
         "/g  /g 20   graph of jpos, iq, vel, tq on/off; at 20 samples/s (1..1000)" & LF &
+        "/f          graph: time / frequency (log-log spectrum)" & LF &
         "/k          keyboard Dvorak / QWERTY" & LF &
         "/b          bus counts: starts, good, errors, no ack, acks given, last send failure;" & LF &
         "            then the last eight keyboard scan codes, and the last eight keys taken" & LF &
@@ -161,11 +167,20 @@ architecture rtl of term is
     constant T_GLO    : string := "   [" & NUL;
     constant T_GTO    : string := " .. " & NUL;
     constant T_GHI    : string := "]                        " & NUL;
+    constant T_SPK    : string := "peak " & NUL;
+    constant T_SHZ    : string := " Hz  [" & NUL;
+    constant T_SEND   : string := " Hz]  lines " & NUL;
+    constant T_D0     : string := "0.001" & NUL;
+    constant T_D1     : string := "0.01" & NUL;
+    constant T_D2     : string := "0.1" & NUL;
+    constant T_D3     : string := "1" & NUL;
+    constant T_SX     : string := " Hz x10    " & NUL;
 
     constant ROM_TXT : string := T_BANNER & T_HELP & T_CAN & T_T1S & T_PROMPT & T_NODE & T_NOSEND & T_WHAT & T_RANGE
                                  & T_ACKON & T_ACKOFF & T_SENT & T_OVF & T_NAN
                                  & T_L0 & T_L1 & T_L2 & T_L3 & T_L4 & T_L5 & T_L6 & T_PAD & T_WAITK & T_DVORAK & T_QWERTY
-                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI;
+                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI
+                                 & T_SPK & T_SHZ & T_SEND & T_D0 & T_D1 & T_D2 & T_D3 & T_SX;
     constant A_BANNER : natural := 0;
     constant A_HELP   : natural := A_BANNER + T_BANNER'length;
     constant A_CAN    : natural := A_HELP + T_HELP'length;
@@ -195,6 +210,14 @@ architecture rtl of term is
     constant A_GLO    : natural := A_G0 + 4 * T_G0'length;
     constant A_GTO    : natural := A_GLO + T_GLO'length;
     constant A_GHI    : natural := A_GTO + T_GTO'length;
+    constant A_SPK    : natural := A_GHI + T_GHI'length;
+    constant A_SHZ    : natural := A_SPK + T_SPK'length;
+    constant A_SEND   : natural := A_SHZ + T_SHZ'length;
+    constant A_D0     : natural := A_SEND + T_SEND'length;
+    constant A_D1     : natural := A_D0 + T_D0'length;
+    constant A_D2     : natural := A_D1 + T_D1'length;
+    constant A_D3     : natural := A_D2 + T_D2'length;
+    constant A_SX     : natural := A_D3 + T_D3'length;
     constant ROM_N    : natural := ROM_TXT'length;
     type t_rom is array (0 to 2047) of std_logic_vector(7 downto 0);
     function make_rom return t_rom is
@@ -265,6 +288,7 @@ architecture rtl of term is
         S_FILL, S_FILL2, S_PUTF, S_SEND, S_SENDW, S_FAIL,
         S_MSG, S_TEXT, S_TEXT1, S_TEXT2, S_TEXT3, S_STAT, S_STAT1, S_STAT2, S_ENUM, S_ENUM2,
         S_MSGE, S_MSGX, S_MSGY, S_BUS, S_BUS2, S_GON, S_LAB, S_LAB1, S_LAB2, S_LAB3, S_LAB4, S_LAB5, S_LAB6, S_LPAD,
+        S_SP1, S_SP2, S_SP3, S_SP4, S_SP5, S_SP6, S_SP7, S_SP8, S_SP9,
         -- subroutines
         R_STR, R_STR2, R_HEX, R_FLT, R_FLT1, R_FIX, R_FIX1, R_FIX1B, R_FIX2, R_FIX3, R_BCD, R_BCD1, R_DIG,
         C_PUT, C_NL1, C_NL2, C_CLR);
@@ -290,6 +314,9 @@ architecture rtl of term is
     signal keylog_r : std_logic_vector(63 downto 0) := (others => '0');
     -- plot
     signal plot_r   : std_logic := '0';
+    signal spec_r   : std_logic := '0';
+    signal prate    : unsigned(9 downto 0) := to_unsigned(100, 10);     -- samples a second
+    signal pidx     : natural range 0 to 9 := 6;                         -- which of the ten rates
     signal ptimer   : natural range 0 to CLK_HZ - 1 := 0;
     signal pper     : natural range 0 to CLK_HZ - 1 := CLK_HZ / 100 - 1;   -- clocks per sample, less one
     signal smp_due  : std_logic := '0';                                  -- the next MotorStatus is a sample
@@ -399,6 +426,9 @@ begin
     dvorak  <= dvorak_r;
     keylog  <= keylog_r;
     plot_on <= plot_r;
+    spec    <= spec_r;
+    -- 0.001, 0.01 ... Hz in bins of (rate / 1024): 1.024, 5.12 or 2.048 bins, times 64
+    kdec    <= to_unsigned(66, 16) when pidx mod 3 = 0 else to_unsigned(328, 16) when pidx mod 3 = 1 else to_unsigned(131, 16);
     smp_stb <= smp_i;
     smp     <= fcap(3) & fcap(2) & fcap(1) & fcap(0);
     tx_data <= txb(to_integer(unsigned(tx_addr)));
@@ -490,6 +520,7 @@ begin
         variable c8   : unsigned(7 downto 0);
         variable nl   : boolean;
         variable lv   : std_logic_vector(31 downto 0);
+        variable pkv  : unsigned(9 downto 0);
 
         procedure put(c : std_logic_vector(7 downto 0); back : t_st) is
         begin
@@ -840,6 +871,14 @@ begin
                                 plot_clr <= '1';
                                 if plot_r = '0' then st <= S_GON; else st <= S_PROMPT; end if;
                             end if;
+                        when x"66" =>                   -- f: the graph in time or in frequency
+                            spec_r <= not spec_r;
+                            if plot_r = '0' then
+                                plot_r <= '1'; plot_clr <= '1';
+                                st <= S_GON;
+                            else
+                                st <= S_PROMPT;
+                            end if;
                         when x"6B" =>                   -- k
                             dvorak_r <= not dvorak_r;
                             if dvorak_r = '0' then say(A_DVORAK, S_PROMPT); else say(A_QWERTY, S_PROMPT); end if;
@@ -912,16 +951,16 @@ begin
                         say(A_WHAT, S_PROMPT);
                     elsif pint = '1' and pgr = '1' then
                         -- plot speed: the next step of 1, 2, 5 at or below what was asked
-                        if    pv >= 1000 then pper <= CLK_HZ / 1000 - 1;
-                        elsif pv >= 500 then pper <= CLK_HZ / 500 - 1;
-                        elsif pv >= 200 then pper <= CLK_HZ / 200 - 1;
-                        elsif pv >= 100 then pper <= CLK_HZ / 100 - 1;
-                        elsif pv >= 50 then pper <= CLK_HZ / 50 - 1;
-                        elsif pv >= 20 then pper <= CLK_HZ / 20 - 1;
-                        elsif pv >= 10 then pper <= CLK_HZ / 10 - 1;
-                        elsif pv >= 5 then pper <= CLK_HZ / 5 - 1;
-                        elsif pv >= 2 then pper <= CLK_HZ / 2 - 1;
-                        else pper <= CLK_HZ - 1;
+                        if    pv >= 1000 then pper <= CLK_HZ / 1000 - 1; prate <= to_unsigned(1000, 10); pidx <= 9;
+                        elsif pv >= 500 then pper <= CLK_HZ / 500 - 1; prate <= to_unsigned(500, 10); pidx <= 8;
+                        elsif pv >= 200 then pper <= CLK_HZ / 200 - 1; prate <= to_unsigned(200, 10); pidx <= 7;
+                        elsif pv >= 100 then pper <= CLK_HZ / 100 - 1; prate <= to_unsigned(100, 10); pidx <= 6;
+                        elsif pv >= 50 then pper <= CLK_HZ / 50 - 1; prate <= to_unsigned(50, 10); pidx <= 5;
+                        elsif pv >= 20 then pper <= CLK_HZ / 20 - 1; prate <= to_unsigned(20, 10); pidx <= 4;
+                        elsif pv >= 10 then pper <= CLK_HZ / 10 - 1; prate <= to_unsigned(10, 10); pidx <= 3;
+                        elsif pv >= 5 then pper <= CLK_HZ / 5 - 1; prate <= to_unsigned(5, 10); pidx <= 2;
+                        elsif pv >= 2 then pper <= CLK_HZ / 2 - 1; prate <= to_unsigned(2, 10); pidx <= 1;
+                        else pper <= CLK_HZ - 1; prate <= to_unsigned(1, 10); pidx <= 0;
                         end if;
                         plot_r   <= '1';
                         plot_clr <= '1';
@@ -1026,7 +1065,11 @@ begin
                         lab_mode <= '1';
                         lab_a <= to_unsigned(li * 64, 8);
                         lj    <= 0;
-                        say(A_G0 + li * T_G0'length, S_LAB1);
+                        if spec_r = '1' then
+                            say(A_G0 + li * T_G0'length, S_SP1);
+                        else
+                            say(A_G0 + li * T_G0'length, S_LAB1);
+                        end if;
                     end if;
                 when S_LAB1 =>                          -- one of the three numbers
                     lv := (others => '0');
@@ -1060,6 +1103,38 @@ begin
                     else
                         putc(' ', S_LPAD);
                     end if;
+                -- in frequency: name, peak f Hz, [lowest .. highest Hz], what the dotted lines are
+                when S_SP1 =>
+                    say(A_SPK, S_SP2);
+                when S_SP2 =>                           -- bin * rate / 1024, as 12-bit fixed point: * 4
+                    pkv := (others => '0');
+                    for a in 0 to 3 loop
+                        if li = a then pkv := unsigned(peaks(10 * a + 9 downto 10 * a)); end if;
+                    end loop;
+                    neg <= '0';
+                    mag <= resize(shift_left(resize(pkv * prate, 32), 2), 32);
+                    fret <= S_SP3; st <= R_FIX;
+                when S_SP3 =>
+                    say(A_SHZ, S_SP4);
+                when S_SP4 =>
+                    neg <= '0'; mag <= shift_left(resize(prate, 32), 2);
+                    fret <= S_SP5; st <= R_FIX;
+                when S_SP5 =>
+                    say(A_GTO, S_SP6);
+                when S_SP6 =>
+                    neg <= '0'; mag <= shift_left(resize(prate, 32), 11);
+                    fret <= S_SP7; st <= R_FIX;
+                when S_SP7 =>
+                    say(A_SEND, S_SP8);
+                when S_SP8 =>
+                    case pidx is
+                        when 0 => say(A_D0, S_SP9);
+                        when 1 | 2 | 3 => say(A_D1, S_SP9);
+                        when 4 | 5 | 6 => say(A_D2, S_SP9);
+                        when others => say(A_D3, S_SP9);
+                    end case;
+                when S_SP9 =>
+                    say(A_SX, S_LPAD);
 
                 when S_SEND =>
                     tx_go <= '1';

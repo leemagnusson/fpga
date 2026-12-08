@@ -10,6 +10,14 @@
 -- rounded up to a power of two per pixel, centred. So each strip scales
 -- itself and there is no multiplier or divider anywhere.
 --
+-- Spectrum (spec = '1'): instead of the samples each strip shows the
+-- spectrum of its last 1024 samples on log-log axes, worked out by plot_fft
+-- one strip at a time whenever there is a new sample: frequency from
+-- (sample rate / 1024) at the left to half the sample rate at the right,
+-- 96 dB from the top of the strip, which is the strongest bin, to the
+-- bottom, dotted lines at decades of frequency. Two curves: the latest
+-- spectrum in the strip's colour and a running average in white.
+--
 -- A strip has a line of text on top of it (lab_*: 64 characters per strip,
 -- written by the terminal with the name, the last value and the range).
 --
@@ -38,6 +46,9 @@ entity vga_plot is
         -- sample side
         clk      : in  std_logic;
         clear    : in  std_logic;                           -- forget the samples
+        spec     : in  std_logic := '0';                    -- show spectra
+        kdec     : in  unsigned(15 downto 0) := to_unsigned(66, 16);   -- lowest decade line in bins (plot_fft)
+        peaks    : out std_logic_vector(39 downto 0);       -- per strip: the strongest bin
         smp      : in  std_logic_vector(127 downto 0);      -- four floats, strip 0 in the low word
         smp_stb  : in  std_logic;
         lab_we   : in  std_logic;
@@ -70,6 +81,8 @@ architecture rtl of vga_plot is
     constant RGB_EDGE  : t_rgb := x"134";
     constant RGB_MIDL  : t_rgb := x"023";
     constant RGB_TEXT  : t_rgb := x"DDD";
+    constant RGB_GRID  : t_rgb := x"357";
+    constant RGB_AVG   : t_rgb := x"FFF";
 
     subtype t_fix is signed(31 downto 0);
     type t_fix4 is array (0 to 3) of t_fix;
@@ -81,7 +94,7 @@ architecture rtl of vga_plot is
     signal lab : t_lab := (others => x"20");
 
     -- ---- sample side ---------------------------------------------------------------
-    type t_st is (S_IDLE, S_CONV, S_SHIFT, S_WRITE, S_SCAN, S_SCAN2, S_SCALE, S_SCALE2, S_PUB);
+    type t_st is (S_IDLE, S_FFT, S_CONV, S_SHIFT, S_WRITE, S_SCAN, S_SCAN2, S_SCALE, S_SCALE2, S_PUB);
     signal st       : t_st := S_IDLE;
     signal raw      : std_logic_vector(127 downto 0) := (others => '0');
     signal ci       : natural range 0 to 3 := 0;
@@ -101,12 +114,30 @@ architecture rtl of vga_plot is
     signal sh_i     : unsigned(4 downto 0) := (others => '0');
     signal pend     : std_logic := '0';                                 -- a sample is waiting
     signal vis      : unsigned(AW downto 0);                            -- samples on screen
+    -- spectrum
+    signal need     : std_logic_vector(3 downto 0) := "0000";           -- strips whose spectrum is out of date
+    signal f_start, f_busy, f_done : std_logic := '0';
+    signal f_strip  : unsigned(1 downto 0) := "00";
+    signal f_addr   : unsigned(AW - 1 downto 0);
+    signal f_peak   : unsigned(9 downto 0);
+    type t_pk4 is array (0 to 3) of unsigned(9 downto 0);
+    signal pk       : t_pk4 := (others => (others => '0'));
+    signal sp_we    : std_logic;
+    signal sp_addr  : unsigned(12 downto 0);
+    signal sp_data  : std_logic_vector(18 downto 0);
+    type t_sp is array (0 to 2**13 - 1) of std_logic_vector(18 downto 0);
+    signal have     : std_logic_vector(3 downto 0) := "0000";           -- strips that have had a spectrum
+    signal f_first  : std_logic := '0';
+    signal fnext    : unsigned(1 downto 0) := "00";                     -- the strips take turns
+    signal spr      : t_sp := (others => (others => '0'));
+    signal sp_ok    : std_logic := '0';                                 -- the heights are from real spectra
+    signal ring_a   : unsigned(AW - 1 downto 0);
     -- published
     signal p_last, p_min, p_max, p_cen : t_fix4 := (others => (others => '0'));
     signal p_sh     : t_sh4 := (others => (others => '0'));
     signal p_wp     : unsigned(AW - 1 downto 0) := (others => '0');
     signal p_count  : unsigned(AW downto 0) := (others => '0');
-    signal xbus     : std_logic_vector(4 * 37 + AW + AW + 1 - 1 downto 0);
+    signal xbus     : std_logic_vector(4 * 37 + AW + AW + 1 + 2 - 1 downto 0);
 
     -- ---- picture side ----------------------------------------------------------------
     signal x1, x2, xs : std_logic_vector(xbus'range) := (others => '0');
@@ -116,6 +147,11 @@ architecture rtl of vga_plot is
     signal d_sh     : t_sh4 := (others => (others => '0'));
     signal d_wp     : unsigned(AW - 1 downto 0) := (others => '0');
     signal d_count  : unsigned(AW downto 0) := (others => '0');
+    signal d_spec, d_spok : std_logic := '0';
+    signal s_addr   : unsigned(12 downto 0) := (others => '0');
+    signal s_q, s_q3, s_q4 : std_logic_vector(18 downto 0) := (others => '0');
+    signal grid5, grid6, sp5, lit2 : std_logic := '0';
+    signal yy2, yprev2 : natural range 0 to SH - 1 := 0;
 
     -- the line: which strip, which line of it
     signal in_y     : std_logic := '0';
@@ -159,7 +195,10 @@ begin
             if a_we = '1' then
                 ring(to_integer(a_addr)) <= std_logic_vector(fx(3)) & std_logic_vector(fx(2)) & std_logic_vector(fx(1)) & std_logic_vector(fx(0));
             end if;
-            a_q <= ring(to_integer(a_addr));
+            a_q <= ring(to_integer(ring_a));
+            if sp_we = '1' then
+                spr(to_integer(sp_addr)) <= sp_data;
+            end if;
             if lab_we = '1' then
                 lab(to_integer(unsigned(lab_addr))) <= lab_data;
             end if;
@@ -169,10 +208,21 @@ begin
     begin
         if rising_edge(pclk) then
             b_q <= ring(to_integer(b_addr));
+            s_q <= spr(to_integer(s_addr));
         end if;
     end process;
 
+    ring_a <= f_addr when f_busy = '1' else a_addr;
     vis    <= count when count < H_ACT else to_unsigned(H_ACT, AW + 1);
+
+    u_fft : entity work.plot_fft
+        generic map (W => H_ACT, SH => SH, TOP => 16 * S)
+        port map (clk => clk, start => f_start, strip => f_strip, first => f_first, wp => wp, kdec => kdec,
+                  rd_addr => f_addr, rd_q => a_q, busy => f_busy, done => f_done, peak => f_peak,
+                  sp_we => sp_we, sp_addr => sp_addr, sp_data => sp_data);
+    g_pk : for i in 0 to 3 generate
+        peaks(10 * i + 9 downto 10 * i) <= std_logic_vector(pk(i));
+    end generate;
 
     g_stats : for i in 0 to 3 generate
         stats(96 * i + 31 downto 96 * i)      <= std_logic_vector(p_last(i));
@@ -183,6 +233,8 @@ begin
     end generate;
     xbus(4 * 37 + AW - 1 downto 4 * 37)            <= std_logic_vector(p_wp);
     xbus(4 * 37 + 2 * AW downto 4 * 37 + AW)       <= std_logic_vector(p_count);
+    xbus(4 * 37 + 2 * AW + 1)                      <= spec;
+    xbus(4 * 37 + 2 * AW + 2)                      <= sp_ok;
 
     -- ---- samples: float to fixed point, into the ring, then the range of each strip --------
     process (clk)
@@ -192,16 +244,36 @@ begin
         variable c  : signed(32 downto 0);
     begin
         if rising_edge(clk) then
-            a_we <= '0';
+            a_we <= '0'; f_start <= '0';
             if smp_stb = '1' then
                 raw <= smp; pend <= '1';
             end if;
+            if f_done = '1' then
+                pk(to_integer(f_strip)) <= f_peak;
+                have(to_integer(f_strip)) <= '1';
+            end if;
+            if have = "1111" then sp_ok <= '1'; end if;
             case st is
                 when S_IDLE =>
-                    if pend = '1' then
+                    if f_busy = '1' or f_start = '1' then
+                        null;                       -- a spectrum is being worked out: the ring is its
+                    elsif pend = '1' then
                         pend <= '0'; ci <= 0;
                         st   <= S_CONV;
+                    elsif spec = '1' and need /= "0000" and count >= 1024 then
+                        -- the next strip in turn that has new samples (with a sample every
+                        -- millisecond there is time for one spectrum between two)
+                        for i in 3 downto 0 loop
+                            if need(to_integer(fnext + i)) = '1' then f_strip <= fnext + i; end if;
+                        end loop;
+                        st <= S_FFT;
                     end if;
+                when S_FFT =>
+                    need(to_integer(f_strip)) <= '0';
+                    f_first <= not have(to_integer(f_strip));
+                    fnext   <= f_strip + 1;
+                    f_start <= '1';
+                    st <= S_IDLE;
 
                 when S_CONV =>                      -- 1.m * 2**(e - 127) as m24 shifted by e - 138
                     w   := raw(32 * ci + 31 downto 32 * ci);
@@ -234,6 +306,7 @@ begin
                     a_addr <= wp;
                     wp     <= wp + 1;
                     if count /= 2**AW - 1 then count <= count + 1; end if;
+                    need <= "1111";
                     sn     <= (others => '0');
                     first  <= '1';
                     st     <= S_SCAN;
@@ -290,7 +363,7 @@ begin
 
             if clear = '1' then
                 count <= (others => '0'); p_count <= (others => '0');
-                pend <= '0';
+                need <= "0000"; sp_ok <= '0'; pend <= '0'; have <= "0000";
                 st <= S_IDLE;
             end if;
         end if;
@@ -317,6 +390,8 @@ begin
             end loop;
             d_wp    <= unsigned(xs(4 * 37 + AW - 1 downto 4 * 37));
             d_count <= unsigned(xs(4 * 37 + 2 * AW downto 4 * 37 + AW));
+            d_spec  <= xs(4 * 37 + 2 * AW + 1);
+            d_spok  <= xs(4 * 37 + 2 * AW + 2);
 
             -- ---- the line ---------------------------------------------------------------------
             if px_x = 0 then
@@ -385,17 +460,26 @@ begin
             -- g1: which sample. The newest is at the right edge
             back := to_unsigned(H_ACT - 1, 13) - xa_r;          -- samples back from the newest
             b_addr <= d_wp - 1 - back(AW - 1 downto 0);
-            if xin_r = '1' and back < d_count then g_val1 <= '1'; else g_val1 <= '0'; end if;
-            if xin_r = '1' and d_count /= 0 and back = d_cm1 then g_new1 <= '1'; else g_new1 <= '0'; end if;   -- the oldest one
+            s_addr <= to_unsigned(strip, 2) & xa_r(10 downto 0);
+            if d_spec = '1' then
+                -- spectrum: every column has a height once there are spectra
+                g_val1 <= xin_r and d_spok;
+                if xa_r = 0 then g_new1 <= '1'; else g_new1 <= '0'; end if;
+            else
+                if xin_r = '1' and back < d_count then g_val1 <= '1'; else g_val1 <= '0'; end if;
+                if xin_r = '1' and d_count /= 0 and back = d_cm1 then g_new1 <= '1'; else g_new1 <= '0'; end if;   -- the oldest one
+            end if;
             -- g2: b_q
             g_val2 <= g_val1; g_new2 <= g_new1;
             -- g3: distance from the middle of the strip's range
             v := signed(b_q(32 * strip + 31 downto 32 * strip));
             diff <= v - d_cen(strip);
             g_val3 <= g_val2; g_new3 <= g_new2;
+            s_q3 <= s_q;
             -- g4: in pixels
             shf <= shift_right(diff, to_integer(d_sh(strip)));
             g_val4 <= g_val3; g_new4 <= g_new3;
+            s_q4 <= s_q3;
             -- g5: the line of the strip, kept inside it
             off := shf;
             if off > MID - 2 then
@@ -405,8 +489,17 @@ begin
             else
                 y := MID - to_integer(off);
             end if;
+            if d_spec = '1' then
+                y := to_integer(unsigned(s_q4(8 downto 0)));
+                if y > SH - 2 then y := SH - 2; end if;
+            end if;
             yy <= y;
+            y := to_integer(unsigned(s_q4(18 downto 10)));
+            if y > SH - 2 then y := SH - 2; end if;
+            yy2 <= y;
             g_val5 <= g_val4; g_new5 <= g_new4;
+            grid5 <= d_spec and g_val4 and s_q4(9);
+            sp5   <= d_spec and g_val4;
             -- g6: lit from the sample before to this one
             if g_val5 = '1' then
                 yprev <= yy;
@@ -416,13 +509,25 @@ begin
                 if yprev < yy then lo := yprev + 1; elsif yprev > yy then hi := yprev - 1; end if;
             end if;
             if g_val5 = '1' and ly >= lo and ly <= hi then lit <= '1'; else lit <= '0'; end if;
+            if grid5 = '1' and ly mod 4 = 0 then grid6 <= '1'; else grid6 <= '0'; end if;
+            -- the average curve of a spectrum, the same way
+            if sp5 = '1' then yprev2 <= yy2; end if;
+            lo := yy2; hi := yy2;
+            if g_new5 = '0' then
+                if yprev2 < yy2 then lo := yprev2 + 1; elsif yprev2 > yy2 then hi := yprev2 - 1; end if;
+            end if;
+            if sp5 = '1' and ly >= lo and ly <= hi then lit2 <= '1'; else lit2 <= '0'; end if;
 
             -- ---- g7 = stage 5: the colour ---------------------------------------------------------
             p := RGB_BACK;
             if txt_4 = '1' then
                 p := RGB_TEXT;
+            elsif lit2 = '1' then
+                p := RGB_AVG;
             elsif lit = '1' then
                 p := RGB_TRACE(strip_4);
+            elsif grid6 = '1' then
+                p := RGB_GRID;
             elsif edge_4 = '1' then
                 p := RGB_EDGE;
             elsif mid_4 = '1' then

@@ -105,7 +105,7 @@ t1s_rtl="t1s_trigger/rtl/t1s_pkg.vhd t1s_trigger/rtl/oversample_in.vhd t1s_trigg
     t1s_trigger/rtl/plca_track.vhd t1s_trigger/rtl/pulse_stretch.vhd t1s_trigger/rtl/seg7.vhd \
     t1s_trigger/rtl/t1s_monitor.vhd t1s_trigger/rtl/proto_detect.vhd t1s_trigger/rtl/canfd_rx.vhd t1s_trigger/rtl/oled_font_pkg.vhd t1s_trigger/rtl/bcd_rate.vhd \
     t1s_trigger/rtl/trig_screen.vhd t1s_trigger/rtl/oled_ssd1331.vhd t1s_trigger/rtl/oled_status.vhd \
-    t1s_trigger/rtl/vga_pkg.vhd t1s_trigger/rtl/vga_clk.vhd t1s_trigger/rtl/vga_scope.vhd t1s_trigger/rtl/vga_status.vhd t1s_trigger/rtl/vga_rally.vhd t1s_trigger/rtl/canfd_tx.vhd t1s_trigger/rtl/ps2_kbd.vhd t1s_trigger/rtl/uart.vhd t1s_trigger/rtl/ansi_keys.vhd t1s_trigger/rtl/term_font_pkg.vhd t1s_trigger/rtl/term.vhd t1s_trigger/rtl/vga_term.vhd t1s_trigger/rtl/vga_plot.vhd t1s_trigger/rtl/top.vhd"
+    t1s_trigger/rtl/vga_pkg.vhd t1s_trigger/rtl/vga_clk.vhd t1s_trigger/rtl/vga_scope.vhd t1s_trigger/rtl/vga_status.vhd t1s_trigger/rtl/vga_rally.vhd t1s_trigger/rtl/canfd_tx.vhd t1s_trigger/rtl/ps2_kbd.vhd t1s_trigger/rtl/uart.vhd t1s_trigger/rtl/ansi_keys.vhd t1s_trigger/rtl/term_font_pkg.vhd t1s_trigger/rtl/term.vhd t1s_trigger/rtl/vga_term.vhd t1s_trigger/rtl/plot_fft.vhd t1s_trigger/rtl/vga_plot.vhd t1s_trigger/rtl/top.vhd"
 # shellcheck disable=SC2086
 ghdl -a $GHDL_FLAGS $t1s_rtl t1s_trigger/sim/tb_top.vhd t1s_trigger/sim/tb_oled.vhd t1s_trigger/sim/tb_sqi.vhd t1s_trigger/sim/tb_seg7.vhd t1s_trigger/sim/tb_vga.vhd t1s_trigger/sim/tb_rally.vhd t1s_trigger/sim/tb_vterm.vhd t1s_trigger/sim/tb_ps2.vhd
 ghdl --elab-run $GHDL_FLAGS tb_top --ieee-asserts=disable-at-0 --assert-level=error
@@ -131,6 +131,7 @@ ghdl --elab-run $GHDL_FLAGS tb_rally --assert-level=error -gPPM_FILE=/dev/null
 group "t1s_trigger: run tb_vterm and tb_ps2 (GHDL), the terminal's text screen and keyboard"
 ghdl --elab-run $GHDL_FLAGS tb_vterm --assert-level=error
 ghdl --elab-run $GHDL_FLAGS tb_vterm --assert-level=error -gPLOT=true
+ghdl --elab-run $GHDL_FLAGS tb_vterm --assert-level=error -gSPEC=true
 ghdl --elab-run $GHDL_FLAGS tb_ps2 --assert-level=error
 endgroup
 

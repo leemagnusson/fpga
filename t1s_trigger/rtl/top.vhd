@@ -159,6 +159,9 @@ architecture rtl of top is
     signal lab_addr, lab_data : std_logic_vector(7 downto 0);
     signal pstats    : std_logic_vector(383 downto 0);
     signal plot_rgb  : std_logic_vector(11 downto 0);
+    signal plot_spec : std_logic;
+    signal plot_kdec : unsigned(15 downto 0);
+    signal plot_peaks : std_logic_vector(39 downto 0);
     signal ovl_rgb   : std_logic_vector(11 downto 0);
     signal pclk      : std_logic;
     signal disp_val  : std_logic_vector(15 downto 0);
@@ -479,7 +482,8 @@ begin
                   tx_go => ktx_go, tx_id => ktx_id, tx_dlc => ktx_dlc, tx_addr => ktx_addr, tx_data => ktx_data,
                   tx_done => ktx_done, tx_ok => ktx_ok, ack_en => term_ack, dvorak => kb_dvorak,
                   plot_on => plot_on, plot_clr => plot_clr, smp => smp, smp_stb => smp_stb,
-                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats, stats => t_stats);
+                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats,
+                  spec => plot_spec, kdec => plot_kdec, peaks => plot_peaks, stats => t_stats);
 
     u_tx : entity work.canfd_tx
         port map (clk => clk, en => mode_can, rxd => can_rxd, bus_idle => c_idle,
@@ -511,7 +515,8 @@ begin
         generic map (H_ACT => VMODES(G_VMODE).h_act, V_ACT => VMODES(G_VMODE).v_act,
                      H_TOT => VMODES(G_VMODE).h_act + VMODES(G_VMODE).h_fp + VMODES(G_VMODE).h_sync + VMODES(G_VMODE).h_bp,
                      ROWS => TERM_ROWS)
-        port map (clk => clk, clear => plot_clr, smp => smp, smp_stb => smp_stb,
+        port map (clk => clk, clear => plot_clr, spec => plot_spec, kdec => plot_kdec, peaks => plot_peaks,
+                  smp => smp, smp_stb => smp_stb,
                   lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, stats => pstats,
                   pclk => pclk, px_x => px_x, px_y => px_y, px_frame => px_frame, rgb => plot_rgb, area => plot_area);
 

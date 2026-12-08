@@ -30,5 +30,6 @@ read_vhdl -vhdl2008 rtl/ansi_keys.vhd
 read_vhdl -vhdl2008 rtl/term_font_pkg.vhd
 read_vhdl -vhdl2008 rtl/term.vhd
 read_vhdl -vhdl2008 rtl/vga_term.vhd
+read_vhdl -vhdl2008 rtl/plot_fft.vhd
 read_vhdl -vhdl2008 rtl/vga_plot.vhd
 read_vhdl -vhdl2008 rtl/top.vhd
