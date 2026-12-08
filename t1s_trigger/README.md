@@ -35,6 +35,8 @@ and OLED over; see [CAN and CAN FD](#can-and-can-fd).
   header (TRIG0..3).
 - Optional: a Digilent Pmod OLEDrgb on connector **JB** shows every trigger
   with its rate (see below).
+- Optional: a USB keyboard in the board's USB-A socket, for the terminal (see
+  below). The board's USB serial port (115200 8N1) does the same job.
 
 ## Controls
 
@@ -161,9 +163,11 @@ One pixel is 30 ns. That is the coarsest step at which a byte of either bus
 (1 µs on CAN FD at 8 Mbit/s, 0.8 µs on T1S) is still wide enough for two hex
 digits, and one bit at 1 Mbit/s for a state name; on 1920 pixels it shows
 28.8 µs either side of the trigger. At that scale single T1S line cells
-(40 ns) merge into a band; the states and bytes are what to read there. A
-new capture is taken whenever one is on screen and the next trigger comes,
-so the view can change every frame; without triggers it keeps the last one.
+(40 ns) merge into a band; the states and bytes are what to read there. The
+bus is recorded all the time and every trigger becomes the middle of the
+view, so what is on screen is the last trigger before the picture was drawn
+(the last one whose 28.8 µs afterwards were complete by then); without
+triggers it keeps the last one.
 The states lag the wire by the decoder's own delay (on CAN a bit is known at
 its sample point). `rtl/vga_scope.vhd`.
 
@@ -227,6 +231,100 @@ status screen back. Works on CAN FD (identifier 0x180 + node, 64 bytes) and
 on 10BASE-T1S (the same 64 bytes from octet 24, packet type 0x0180 + node).
 All of it is in `rtl/vga_rally.vhd`; `sim/tb_rally.vhd` plays it.
 
+## Terminal
+
+A keyboard and the VGA screen make a small terminal for obot motor
+controllers on a CAN FD bus: text API, `MotorStatus`, `MotorCommand`, node
+selection. There is no processor in it; `rtl/term.vhd` is a state machine.
+
+Press any key and the terminal takes over the screen (80 columns, X11
+"misc-fixed" 8x13 font); Esc gives the status screen back. Keys come from a
+USB keyboard in the board's USB-A socket (the board hands it over as PS/2) or
+from the USB serial port, and everything printed also goes out on the serial
+port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
+
+| Type | What happens |
+|------|--------------|
+| a line of text | sent to the selected node's text API; the answer is printed |
+| Enter on an empty line | the last line of text again |
+| Up, Down | the last eight lines again |
+| Left, Right, Home, End, Backspace, Delete | edit the line |
+| `/n 5` | select node 5 (0 to 127). The prompt shows the bus and the node: `can 5> ` |
+| `/e` | enumerate: every node that answers is listed |
+| `/s` | ask for one `MotorStatus` and print it |
+| `/w` | watch: `MotorStatus` five times a second on one line, until a key |
+| `/o`, `/d` | `MotorCommand` with mode open, damped |
+| `/c 1.5` | `MotorCommand`, mode current, `current_desired` 1.5 A |
+| `/p -0.25` | mode position, `position_desired` -0.25 rad |
+| `/v 2` | mode velocity, `velocity_desired` 2 rad/s |
+| `/t 0.1` | mode torque, `torque_desired` 0.1 Nm |
+| `/g` | graph: scrolling plots of joint position, current, velocity and torque over the upper part of the screen; again to stop |
+| `/g 20` | the same at 20 samples a second (1, 2, 5, 10 ... 1000; it starts at 100) |
+| `/a` | acknowledge other nodes' frames, on / off (off at power-up) |
+| `/k` | keyboard layout: Dvorak (the default) or QWERTY. The serial port is not affected |
+| `/b` | bus counts in hex: frame starts, good frames, errors, frames without acknowledge, acknowledges given, why the last send failed; then the last eight keyboard scan codes and the last eight keys taken |
+| `/h` | help |
+
+A command is sent once; the motor does what its firmware does with a single
+`MotorCommand` (it keeps the mode until told otherwise unless a host timeout
+is configured). **`/p`, `/v`, `/c` and `/t` move the motor.**
+
+A status line shows `motor_position`, `joint_position`, `iq`, `torque` and
+`motor_velocity` with three decimals, and the mode and error words in hex:
+
+    pos 123.456  jpos -1.500  iq 0.001  tq 0.000  vel -100.000  mode 03  err 00000000
+
+**Graph** (`rtl/vga_plot.vhd`). `/g` puts four strips over the upper rows of
+the terminal: `joint_position`, `iq`, `motor_velocity` and `torque` of the
+selected node, the newest sample at the right, one sample per pixel column.
+Each strip scales itself to the lowest and highest value on screen (in powers
+of two per pixel) and has a line of text with the last value and that range.
+The terminal stays usable underneath, so a command can be typed and its
+effect watched. The samples are the node's `MotorStatus` frames: the terminal
+asks for one every sample period, unless another node is already asking at
+least that often, in which case it only listens (two requests with the same
+identifier at once would collide).
+
+**Serial port.** Lines end in CR LF. The cursor keys arrive as the usual
+escape sequences (`ESC [ A` and so on); an ESC on its own is the Esc key after
+20 ms. Redrawing a line uses CR and `ESC [ K`.
+
+**Numbers.** Typed values are decimal with up to three places, at most
+±524287. They pass through a fixed-point number with 12 fraction bits, so
+what is sent is the nearest multiple of 1/4096 (0.001 becomes 0.000977).
+Floats from the motor print the same way; larger ones print as `ovf`.
+
+**On the wire** (obot `motorlib`: `communication/can_communication.h`,
+`motor_messages.h`). CAN FD, 11-bit identifier = message << 7 | node:
+
+| Identifier | Message |
+|------------|---------|
+| 0x080 + node | `MotorCommand` to the node, 48 bytes |
+| 0x180 + node | `MotorStatus`: an empty frame asks for it, the node answers with 64 bytes |
+| 0x200 + node | text to the node, zero terminated |
+| 0x280 + node | text from the node; a first byte of 0 marks a control packet, of which the "long packet" (type 2, text from byte 8) is printed |
+| 0x7FF | enumerate; a node answers with an empty frame 0x780 + node |
+
+**Transmitter** (`rtl/canfd_tx.vhd`). The tap's RS-485 driver sends the
+frames: enabled for a dominant bit, off for a recessive one, with its data
+pin set to the polarity the autodetect found for dominant. Frames are CAN FD
+without bit-rate switch, so they run at 1 Mbit/s throughout; a CAN FD node
+accepts them whatever its data rate is. Every bit is read back: losing
+arbitration means waiting for the bus and trying again, a wrong bit or a
+missing acknowledge ends the attempt, and after four attempts the terminal
+says `not sent`. It only sends once the bus has been recognised as CAN, so a
+silent bus has to carry one frame from somebody first. No error frames are
+sent.
+
+**Acknowledge.** With `/a` on, the decoder drives the ACK slot of every frame
+whose CRC it found good. That is what a lone motor needs to stop repeating
+its frames when no other node is on the bus; with it off the monitor stays
+passive apart from the frames typed in.
+
+**Not there yet.** 10BASE-T1S: the prompt shows `t1s` and nothing can be
+sent. Text longer than 63 characters. The motor's other message types. Other
+values in the graph.
+
 ## Trigger timing
 
 Events are recognised when the symbol that defines them is complete, so the
@@ -259,7 +357,7 @@ In CAN mode LED10 blinks once every two seconds and the OLED header shows
 `CAN`.
 
 **Decoder** (`rtl/canfd_rx.vhd`). Passive: it never drives the bus and never
-acknowledges. Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
+acknowledges (unless the terminal is told to, see "Terminal"). Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
 without bit-rate switching, 1 Mbit/s nominal and 8 Mbit/s in the data phase
 (generics `NBT`, `NSP`, `DBT`, in 5 ns steps). It follows the
 transmitter by restarting its bit on every recessive-to-dominant edge, removes
@@ -442,6 +540,18 @@ monitor sees (CRC error), disturbs the bus (error flag), removes the
 acknowledging node (no ACK), swaps CANH/CANL, and switches to T1S activity and
 back to check the autodetect. It needs the submodule
 (`git submodule update --init third_party/CTU-CAN-FD`).
+
+`sim/tb_term.vhd` (`sim/run_term.sh`) is the terminal on the same kind of bus:
+one CTU CAN FD controller plays the motor, a second one is another node.
+Commands are typed in through the serial port; the test checks the frames the
+terminal sends (identifier, length, data, and that a real controller
+acknowledges them), what it prints for text, long packets, `MotorStatus` and
+enumerate answers, the acknowledge it gives with `/a`, and the message when
+nobody answers, line editing and history, and the graph's requests.
+`sim/tb_vterm.vhd` draws one frame of the text screen into
+`sim/term_frame.ppm` and, with `-gPLOT=true`, one of the graph with made-up
+samples into `sim/plot_frame.ppm`. `sim/tb_ps2.vhd` sends scan codes to the
+keyboard receiver in both layouts.
 
 ### Waveforms
 

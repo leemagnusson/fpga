@@ -23,4 +23,12 @@ read_vhdl -vhdl2008 rtl/vga_clk.vhd
 read_vhdl -vhdl2008 rtl/vga_scope.vhd
 read_vhdl -vhdl2008 rtl/vga_status.vhd
 read_vhdl -vhdl2008 rtl/vga_rally.vhd
+read_vhdl -vhdl2008 rtl/canfd_tx.vhd
+read_vhdl -vhdl2008 rtl/ps2_kbd.vhd
+read_vhdl -vhdl2008 rtl/uart.vhd
+read_vhdl -vhdl2008 rtl/ansi_keys.vhd
+read_vhdl -vhdl2008 rtl/term_font_pkg.vhd
+read_vhdl -vhdl2008 rtl/term.vhd
+read_vhdl -vhdl2008 rtl/vga_term.vhd
+read_vhdl -vhdl2008 rtl/vga_plot.vhd
 read_vhdl -vhdl2008 rtl/top.vhd

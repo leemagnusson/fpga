@@ -64,8 +64,10 @@ entity canfd_rx is
         NBT : positive := 200;   -- nominal bit time in half clocks: 1 Mbit/s
         NSP : positive := 130;   -- nominal sample point: 65 % (see above)
         DBT : positive := 25;    -- data-phase bit time: 8 Mbit/s
-        BRS_INIT : positive := 190  -- BRS bit length until one is measured. Long on purpose: an edge that
-                                -- comes sooner is simply taken, one that comes later is a misread
+        BRS_INIT : positive := 158  -- BRS bit length until one is measured: that of a node sampling at 75 %
+                                -- and 70 %. It only matters for a frame with a recessive ESI bit (an error
+                                -- passive sender) before any other: there is no edge to time then. An
+                                -- edge up to half a data bit either side of the guess is still followed
     );
     port (
         clk          : in  std_logic;
@@ -102,7 +104,10 @@ entity canfd_rx is
         fld          : out std_logic;                                          -- level: in the identifier or the CRC
         fld_val      : out std_logic_vector(31 downto 0) := (others => '0');   -- that field, hex digits from the left ...
         fld_nd       : out std_logic_vector(3 downto 0) := (others => '0');    -- ... this many of them ...
-        fld_stb      : out std_logic := '0'                                    -- ... valid for one clock
+        fld_stb      : out std_logic := '0';                                   -- ... valid for one clock
+        -- for a node that takes part (canfd_tx, the terminal)
+        idle         : out std_logic;                                          -- level: waiting for a start of frame
+        ack_dom      : out std_logic := '0'                                    -- level: the ACK slot of a frame with a good CRC
     );
 end entity canfd_rx;
 
@@ -191,6 +196,7 @@ begin
         report "canfd_rx: the sample point must leave at least two clocks to the end of the bit" severity failure;
 
     busy       <= '0' when state = ST_INTEG or state = ST_IDLE else '1';
+    idle       <= '1' when state = ST_IDLE else '0';
     data_phase <= fast;
     id  <= id_r;
     ide <= ide_r;
@@ -265,6 +271,8 @@ begin
             elsif p >= bt then
                 p := p - bt;
                 wrapped := true;
+                -- the ACK slot starts here; hold it for 85 % of the bit
+                if state = ST_ACK and crc_ok = '1' and fast = '0' then ack_dom <= '1'; end if;
                 sampled <= '0';
                 if brs_wait = '1' then fast <= '1'; end if;
                 brs_wait <= '0';
@@ -274,6 +282,7 @@ begin
             end if;
             -- the sample is registered here and decoded in the next clock, which keeps the bit
             -- counter and the frame logic out of each other's timing paths
+            if p >= (NBT * 17) / 20 then ack_dom <= '0'; end if;
             smp_r <= '0';
             if fast = '1' then
                 -- Data phase. The tap sees the bus let go of a dominant bit so late that a lone
