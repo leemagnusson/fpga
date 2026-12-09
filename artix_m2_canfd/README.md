@@ -246,6 +246,41 @@ jumper wires between the cable and the probe
 table that was used to bring the first board up). Fix the footprint before
 the next order.
 
+### Wanted in the next revision
+
+Asked for on 2026-12-09, none of it in the design yet:
+
+1. **CAN supply 3.3 V or 5 V, by solder jumper.** Today the transceivers
+   are fed from the 5 V boost only. The MCP2542FD needs 4.5 to 5.5 V, so a
+   jumper on their supply also needs a part that runs from 3.3 V in the same
+   footprint when it is set that way (TI has 3.3 V CAN FD parts with this
+   pinout, TCAN3413/TCAN3414: check their ratings and the 8 Mbit/s). The
+   connectors carry no supply (CANH, CANL, GND), so if a supply for the cable
+   was meant instead, that is a connector change too.
+2. **Termination by solder jumper** per bus. Today it is a 120 ohm resistor
+   that is not fitted (DNP) and has to be soldered on.
+3. **A standard 10-pin JTAG pinout.** Today: Tag-Connect TC2050 pads,
+   numbered wrongly on the boards made so far (below), so no standard cable
+   fits. Correct the numbering and put the signals where a standard 10-pin
+   debug cable expects them (which standard is still to be chosen; the ARM
+   10-pin layout is what Tag-Connect's own cables and most probes assume).
+4. **LEDs on the top side.** Today they are on the back, under the headers.
+5. **More common-mode range on the CAN buses, towards 50 V**, if today's is
+   low. It is: the MCP2542FD works with the bus within about -12 to +12 V of
+   its ground (the usual CAN range) and survives -58 to +58 V on the bus pins
+   without working there (figures from memory of the data sheet, DS20005514:
+   check before relying on them). No transceiver on a shared ground gets to
+   50 V: the widest are about +-30 V. The 3.3 V parts of item 1 are among
+   them (TCAN3413/TCAN3414: receiver common-mode input +-30 V, bus fault
+   protection +-58 V, per TI's product page; the 58 V is again what they
+   survive, not where they work), so that change alone would take the buses
+   from about +-12 V to about +-30 V. The TCAN1042 family has +-30 V too but
+   stops at 5 Mbit/s. A ground offset of 50 V needs
+   isolated buses: an isolated CAN FD transceiver with its own supply (Analog
+   Devices ADM3055E class, 12 Mbit/s; TI ISO1042 is 5 Mbit/s), or a digital
+   isolator and an isolated 5 V supply in front of today's part. Both are
+   much larger than a DFN-8: four isolated buses may not fit a 22 mm card.
+
 Review list, most important first:
 
 1. **Routing** is yours: BGA fan-out, the four PCIe pairs (100 ohm
