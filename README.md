@@ -24,6 +24,22 @@ CI=1 ./go.sh
 
 Two GitHub Actions workflows live in `.github/workflows/`.
 
+Both run for pull requests and for pushes to `main`, and only for what the
+change touches. Each starts with a "Select builds" job that hands the changed
+files to `ci/changed.sh`:
+
+- a change to documentation, a board layout (`artix_m2_canfd/`,
+  `t1s_trigger/pmod/`), the host software (`litefury_canfd/sw/`) or the runner
+  set-up builds nothing;
+- a change inside a project runs `ci/check.sh` and the Vivado build of that
+  project only; simulation files run `ci/check.sh` alone;
+- a file the script has no rule for, and a run started by hand from the
+  Actions page, builds everything.
+
+`ci/changed.sh` also holds the list of Vivado projects. When a build starts
+reading files from a new place, add the place there. To see what a change
+selects: `ci/changed.sh origin/main...HEAD`.
+
 ### `ci.yml` (runs everywhere, no setup)
 
 Runs on GitHub-hosted runners in the `hdlc/ghdl:yosys` container and executes
