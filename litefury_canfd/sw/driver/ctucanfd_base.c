@@ -2100,6 +2100,17 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr, int irq, unsigne
 		u32 rate = ctucan_read32(priv, CTUCANFD_TSCAP_RATE);
 		u32 nbuf = ctucan_read32(priv, CTUCANFD_TSCAP_NBUF);
 
+		/* The block counts the core's own clock and says how fast that is. These
+		 * cards run the core at 80 MHz, not the 100 MHz ctucanfd_pci assumes for
+		 * every card; bit timing has to be worked out for the real rate, or
+		 * "bitrate 1000000" comes out 20 % slow on the wire.
+		 */
+		if (rate >= 1000000 && rate != priv->can.clock.freq) {
+			dev_info(dev, "core clock %u Hz (from the card), not the assumed %u\n",
+				 rate, priv->can.clock.freq);
+			priv->can.clock.freq = rate;
+		}
+
 		if (rate >= 1000000 && nbuf >= ntxbufs) {
 			priv->hwts = true;
 			priv->hwts_rate = rate;

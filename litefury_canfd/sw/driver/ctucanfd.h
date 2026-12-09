@@ -33,7 +33,7 @@ enum ctu_can_fd_can_registers;
 /* Version of this out-of-tree copy (mainline driver of Linux 7.0 plus the
  * changes listed in the README of litefury_canfd); also the DKMS version.
  */
-#define CTUCANFD_FPGA2_VERSION "7.1.3"
+#define CTUCANFD_FPGA2_VERSION "7.1.4"
 
 #define CTUCAN_MAX_TXTB 8
 
