@@ -516,7 +516,7 @@ static int ctucan_set_bittiming(struct net_device *ndev)
 static int ctucan_set_data_bittiming(struct net_device *ndev)
 {
 	struct ctucan_priv *priv = netdev_priv(ndev);
-	struct can_bittiming *dbt = &priv->can.fd.data_bittiming;
+	struct can_bittiming *dbt = &ctucan_can_fd(priv)->data_bittiming;
 
 	/* Note that dbt may be modified here */
 	return ctucan_set_btr(ndev, dbt, false);
@@ -531,7 +531,7 @@ static int ctucan_set_data_bittiming(struct net_device *ndev)
 static int ctucan_set_secondary_sample_point(struct net_device *ndev)
 {
 	struct ctucan_priv *priv = netdev_priv(ndev);
-	struct can_bittiming *dbt = &priv->can.fd.data_bittiming;
+	struct can_bittiming *dbt = &ctucan_can_fd(priv)->data_bittiming;
 	int ssp_offset = 0;
 	u32 ssp_cfg = 0; /* No SSP by default */
 
@@ -1894,6 +1894,7 @@ static int ctucan_get_berr_counter(const struct net_device *ndev, struct can_ber
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
 static int ctucan_hwtstamp_get(struct net_device *ndev, struct kernel_hwtstamp_config *cfg)
 {
 	struct ctucan_priv *priv = netdev_priv(ndev);
@@ -1912,6 +1913,18 @@ static int ctucan_hwtstamp_set(struct net_device *ndev, struct kernel_hwtstamp_c
 		return -EOPNOTSUPP;
 	return can_hwtstamp_set(ndev, cfg, extack);
 }
+
+#else
+/* Before 6.19 the CAN helper for the timestamping requests is an ioctl handler */
+static int ctucan_eth_ioctl(struct net_device *ndev, struct ifreq *ifr, int cmd)
+{
+	struct ctucan_priv *priv = netdev_priv(ndev);
+
+	if (!priv->hwts)
+		return -EOPNOTSUPP;
+	return can_eth_ioctl_hwts(ndev, ifr, cmd);
+}
+#endif
 
 static int ctucan_get_ts_info(struct net_device *ndev, struct kernel_ethtool_ts_info *info)
 {
@@ -1961,8 +1974,12 @@ static const struct net_device_ops ctucan_netdev_ops = {
 	.ndo_open	= ctucan_open,
 	.ndo_stop	= ctucan_close,
 	.ndo_start_xmit	= ctucan_start_xmit,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
 	.ndo_hwtstamp_get = ctucan_hwtstamp_get,
 	.ndo_hwtstamp_set = ctucan_hwtstamp_set,
+#else
+	.ndo_eth_ioctl	= ctucan_eth_ioctl,
+#endif
 };
 
 static const struct ethtool_ops ctucan_ethtool_ops = {
@@ -2026,12 +2043,12 @@ int ctucan_probe_common(struct device *dev, void __iomem *addr, int irq, unsigne
 	priv->ntxbufs = ntxbufs;
 	priv->dev = dev;
 	priv->can.bittiming_const = &ctu_can_fd_bit_timing_max;
-	priv->can.fd.data_bittiming_const = &ctu_can_fd_bit_timing_data_max;
+	ctucan_can_fd(priv)->data_bittiming_const = &ctu_can_fd_bit_timing_data_max;
 	priv->can.do_set_mode = ctucan_do_set_mode;
 
 	/* Needed for timing adjustment to be performed as soon as possible */
 	priv->can.do_set_bittiming = ctucan_set_bittiming;
-	priv->can.fd.do_set_data_bittiming = ctucan_set_data_bittiming;
+	ctucan_can_fd(priv)->do_set_data_bittiming = ctucan_set_data_bittiming;
 
 	priv->can.do_get_berr_counter = ctucan_get_berr_counter;
 	priv->can.ctrlmode_supported = CAN_CTRLMODE_LOOPBACK

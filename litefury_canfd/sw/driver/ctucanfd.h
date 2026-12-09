@@ -28,6 +28,8 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
+#include "ctucanfd_compat.h"
+
 enum ctu_can_fd_can_registers;
 
 /* Version of this out-of-tree copy (mainline driver of Linux 7.0 plus the

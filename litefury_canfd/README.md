@@ -314,6 +314,12 @@ sudo ./hwts_test.py can0 10   # TX (error queue) and RX stamps for sent frames
 boot and is rebuilt for each new kernel; `--remove` undoes that.
 `hwts-load.sh` is for trying freshly built modules by hand.
 
+The copy is written against Linux 7.0 and builds on kernels back to 6.8:
+`ctucanfd_compat.h` gives an older kernel the 7.0 names it lacks, and before
+6.19 the timestamping requests arrive through `ndo_eth_ioctl`. That is for
+hosts that cannot run a newer kernel, such as a Jetson Orin (Jetson Linux
+R39, 6.8).
+
 With hardware timestamps the copy also delivers frames in bus order. Mainline
 passes the echo of a transmitted frame up when the transmit interrupt is
 served and received frames from NAPI; over PCIe that interrupt is often
