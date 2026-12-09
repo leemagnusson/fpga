@@ -512,8 +512,16 @@ Data-dependent triggers (addresses, payload patterns) are not implemented.
 cd t1s_trigger
 ./go.sh                                   # Vivado: synth, place, route, bitstream, program over JTAG
 CI=1 ./go.sh                              # build only
+../ci/vivado.sh -mode batch -source flash.tcl   # write top.bin to the SPI flash (after a build)
 docker run --rm -v "$PWD/..":/src -w /src/t1s_trigger hdlc/ghdl:yosys sim/run.sh   # testbenches
 ```
+
+`./go.sh` loads the FPGA over JTAG only, which is lost at power-off.
+`flash.tcl` writes the build to the board's SPI flash; with jumper JP1 on QSPI
+the design then loads at power-on. The Basys 3 shipped with two flash chips:
+if Vivado reports an ID mismatch, run it again with
+`FLASH_PART=s25fl032p-spi-x1_x2_x4` (Spansion, older boards; the default is
+the Macronix `mx25l3273f-spi-x1_x2_x4`).
 
 `sim/tb_top.vhd` contains a behavioural 10BASE-T1S transmitter (DME, 4B/5B,
 scrambler, FCS) driving a model of the two fail-safe receivers, alternates the
