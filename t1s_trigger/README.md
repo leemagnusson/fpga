@@ -175,7 +175,8 @@ first trigger the view is empty: TRIG0 needs a switch up.
 
 **Every trigger at once (`/f` in the terminal).** With `/f 1` to `/f 7` the
 waveform and the ticks show all triggers on top of each other, coloured by
-how often the line was there:
+how often the line was there; it starts out at `/f 3`, and `/f 0` shows the
+last trigger alone:
 
 | Colour | Means |
 |--------|-------|
@@ -185,9 +186,9 @@ how often the line was there:
 
 | `/f` | A single trigger's trace is gone after | |
 |------|------|--|
-| 0 | | the last trigger only (power-up) |
+| 0 | | the last trigger only |
 | 1 | one frame | everything that happened in the last 1/60 s |
-| 2, 3, 4, 5, 6 | 4, 16, 64, 256, 1024 frames (0.07, 0.3, 1, 4, 17 s at 60 Hz) | a trace fades a colour step at a time; what keeps happening stays |
+| 2, 3, 4, 5, 6 | 4, 16, 64, 256, 1024 frames (0.07, 0.3, 1, 4, 17 s at 60 Hz) | a trace fades a colour step at a time; what keeps happening stays. 3 is the power-up setting |
 | 7 | never | counts until `/f 7` is typed again |
 
 The setting is shown after `FADE` in the view's title. Any `/f` with a number
@@ -292,7 +293,7 @@ port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
 | `/t 0.1` | mode torque, `torque_desired` 0.1 Nm |
 | `/g` | graph: scrolling plots of joint position, current, velocity and torque over the upper part of the screen; again to stop |
 | `/g 20` | the same at 20 samples a second (1, 2, 5, 10 ... 1000; it starts at 100) |
-| `/f 4` | the status screen's bus view shows every trigger, fading: 0 the last one only, 1 to 6 faster to slower, 7 never (see "VGA status screen") |
+| `/f 4` | the status screen's bus view shows every trigger, fading: 0 the last one only, 1 to 6 faster to slower (3 at power-up), 7 never (see "VGA status screen") |
 | `/f` | the list of those settings |
 | `/a` | acknowledge other nodes' frames, on / off (off at power-up) |
 | `/k` | keyboard layout: Dvorak (the default) or QWERTY. The serial port is not affected |

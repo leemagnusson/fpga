@@ -23,7 +23,8 @@
 --   /k                  keyboard layout: Dvorak (the default) / QWERTY
 --   /f 4                bus view of the status screen: show every trigger, not only the last, each
 --                       fading away (1: after a frame .. 6: slowly; 7: never; 0: the last trigger
---                       only, as at power-up). Any /f with a number starts the picture afresh
+--                       only). At power-up it is 3 (DEF_FADE). Any /f with a number starts the
+--                       picture afresh
 --   /f                  the list of those settings
 --   /b                  bus counts: frame starts, good, errors, no acknowledge, acknowledges given,
 --                       and why the last send failed
@@ -64,7 +65,8 @@ entity term is
     generic (
         CLK_HZ : positive := 100_000_000;
         ROWS   : positive := 22;                -- text rows on screen, at most 32
-        COLS   : positive := 80
+        COLS   : positive := 80;
+        DEF_FADE : natural range 0 to 7 := 3    -- the bus view's fade setting at power-up (/f)
     );
     port (
         clk      : in  std_logic;
@@ -171,6 +173,7 @@ architecture rtl of term is
     constant T_GHI    : string := "]                        " & NUL;
     constant T_FADE   : string :=
         "/f 0  the last trigger only    /f 1  all triggers of a frame" & LF &
+        "/f 3  at power-up" & LF &
         "/f 2..6  all triggers; one is gone after 4, 16, 64, 256, 1024 frames" & LF &
         "/f 7  all triggers, never fading (/f 7 again starts afresh)" & LF & NUL;
     constant T_FADEOK : string := "bus view fade set (Esc: status screen)" & LF & NUL;
@@ -311,7 +314,7 @@ architecture rtl of term is
     signal smp_i    : std_logic := '0';
     signal pgr      : std_logic := '0';                                  -- the number being read is a plot speed
     signal pfd      : std_logic := '0';                                  -- ... or the bus view's fade setting
-    signal fade_r   : std_logic_vector(2 downto 0) := "000";
+    signal fade_r   : std_logic_vector(2 downto 0) := std_logic_vector(to_unsigned(DEF_FADE, 3));
     signal ptick, ltick : std_logic := '0';                             -- time to ask for a status / to redo the labels
     signal st_rx    : std_logic := '0';                                  -- a MotorStatus of the node went by
     signal st_seen  : std_logic := '0';                                  -- ... since the last time one was due
