@@ -107,7 +107,7 @@ t1s_rtl="t1s_trigger/rtl/t1s_pkg.vhd t1s_trigger/rtl/oversample_in.vhd t1s_trigg
     t1s_trigger/rtl/trig_screen.vhd t1s_trigger/rtl/oled_ssd1331.vhd t1s_trigger/rtl/oled_status.vhd \
     t1s_trigger/rtl/vga_pkg.vhd t1s_trigger/rtl/vga_clk.vhd t1s_trigger/rtl/vga_scope.vhd t1s_trigger/rtl/vga_status.vhd t1s_trigger/rtl/vga_rally.vhd t1s_trigger/rtl/canfd_tx.vhd t1s_trigger/rtl/ps2_kbd.vhd t1s_trigger/rtl/uart.vhd t1s_trigger/rtl/ansi_keys.vhd t1s_trigger/rtl/term_font_pkg.vhd t1s_trigger/rtl/term.vhd t1s_trigger/rtl/vga_term.vhd t1s_trigger/rtl/vga_plot.vhd t1s_trigger/rtl/top.vhd"
 # shellcheck disable=SC2086
-ghdl -a $GHDL_FLAGS $t1s_rtl t1s_trigger/sim/tb_top.vhd t1s_trigger/sim/tb_oled.vhd t1s_trigger/sim/tb_sqi.vhd t1s_trigger/sim/tb_seg7.vhd t1s_trigger/sim/tb_vga.vhd t1s_trigger/sim/tb_rally.vhd t1s_trigger/sim/tb_vterm.vhd t1s_trigger/sim/tb_ps2.vhd
+ghdl -a $GHDL_FLAGS $t1s_rtl t1s_trigger/sim/tb_top.vhd t1s_trigger/sim/tb_oled.vhd t1s_trigger/sim/tb_sqi.vhd t1s_trigger/sim/tb_seg7.vhd t1s_trigger/sim/tb_vga.vhd t1s_trigger/sim/tb_scope.vhd t1s_trigger/sim/tb_rally.vhd t1s_trigger/sim/tb_vterm.vhd t1s_trigger/sim/tb_ps2.vhd
 ghdl --elab-run $GHDL_FLAGS tb_top --ieee-asserts=disable-at-0 --assert-level=error
 endgroup
 
@@ -123,6 +123,11 @@ group "t1s_trigger: run tb_vga (GHDL), VGA status screen (640x480 T1S, 1280x720 
 ghdl --elab-run $GHDL_FLAGS tb_vga --assert-level=error -gPPM_FILE=/dev/null
 ghdl --elab-run $GHDL_FLAGS tb_vga --assert-level=error -gMODE=1 -gCAN=true -gPPM_FILE=/dev/null
 ghdl --elab-run $GHDL_FLAGS tb_vga --assert-level=error -gREAL_FRAMES=4 -gPPM_FILE=/dev/null
+ghdl --elab-run $GHDL_FLAGS tb_vga --assert-level=error -gFADE=4 -gPPM_FILE=/dev/null
+endgroup
+
+group "t1s_trigger: run tb_scope (GHDL), the bus view: every trigger read back, the picture of all of them, fading"
+ghdl --elab-run $GHDL_FLAGS tb_scope --assert-level=error
 endgroup
 
 group "t1s_trigger: run tb_rally (GHDL), the game in the VGA screen"

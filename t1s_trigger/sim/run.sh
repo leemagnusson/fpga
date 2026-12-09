@@ -2,7 +2,7 @@
 # Run the testbenches with GHDL. Locally without GHDL installed:
 #   docker run --rm --user "$(id -u)" -v "$PWD/..":/src -w /src/t1s_trigger hdlc/ghdl:yosys sim/run.sh
 # tb_oled leaves sim/oled_frame.ppm (python3 sim/ppm2png.py sim/oled_frame.ppm frame.png to view),
-# tb_vga sim/vga_frame.ppm, tb_rally sim/rally_frame.ppm and tb_vterm sim/term_frame.ppm (640x480; add 1 as
+# tb_vga sim/vga_frame.ppm (and sim/vga_fade.ppm with the bus view fading), tb_rally sim/rally_frame.ppm and tb_vterm sim/term_frame.ppm (640x480; add 1 as
 # the scale to ppm2png.py). The terminal on a CAN bus is a separate run, sim/run_term.sh.
 #
 # Waveforms:  sim/run.sh --wave   writes sim/tb_top.ghw and sim/tb_oled.ghw (GTKWave)
@@ -34,11 +34,13 @@ rtl="rtl/t1s_pkg.vhd rtl/oversample_in.vhd rtl/edge_time.vhd rtl/sqi_calc.vhd rt
      rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/vga_pkg.vhd rtl/vga_clk.vhd rtl/vga_scope.vhd rtl/vga_status.vhd rtl/vga_rally.vhd rtl/canfd_tx.vhd rtl/ps2_kbd.vhd rtl/uart.vhd rtl/ansi_keys.vhd rtl/term_font_pkg.vhd rtl/term.vhd rtl/vga_term.vhd rtl/vga_plot.vhd rtl/top.vhd"
 ghdl -a --std=08 --workdir="$work" --work=unisim ../ci/unisim_stub.vhd   # vendor primitive stand-ins
 # shellcheck disable=SC2086
-ghdl -a --std=08 --workdir="$work" -P"$work" $rtl sim/tb_top.vhd sim/tb_oled.vhd sim/tb_sqi.vhd sim/tb_seg7.vhd sim/tb_vga.vhd sim/tb_rally.vhd sim/tb_vterm.vhd sim/tb_ps2.vhd
+ghdl -a --std=08 --workdir="$work" -P"$work" $rtl sim/tb_top.vhd sim/tb_oled.vhd sim/tb_sqi.vhd sim/tb_seg7.vhd sim/tb_vga.vhd sim/tb_scope.vhd sim/tb_rally.vhd sim/tb_vterm.vhd sim/tb_ps2.vhd
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_top --ieee-asserts=disable-at-0 --assert-level=failure \
      $(dump tb_top) "${args[@]}"
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_seg7 --assert-level=failure
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vga --assert-level=failure -gPPM_FILE=sim/vga_frame.ppm
+ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vga --assert-level=failure -gFADE=4 -gPPM_FILE=sim/vga_fade.ppm
+ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_scope --assert-level=failure
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_rally --assert-level=failure -gPPM_FILE=sim/rally_frame.ppm
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vterm --assert-level=failure -gPPM_FILE=sim/term_frame.ppm
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vterm --assert-level=failure -gPLOT=true -gPPM_FILE=sim/plot_frame.ppm

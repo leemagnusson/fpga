@@ -11,7 +11,8 @@
 -- The frame is written to PPM_FILE (binary PPM; sim/ppm2png.py turns it into a
 -- PNG). Prints "TB PASSED" and stops.
 --
--- Generics: MODE is the video mode (vga_pkg), CAN picks the CAN screen.
+-- Generics: MODE is the video mode (vga_pkg), CAN picks the CAN screen, FADE
+-- the bus view's fade setting (its own test is tb_scope).
 -- REAL_FRAMES = n runs the real column timing instead: n frames at one column
 -- per frame with the bus always busy, after which the bus load graph must
 -- hold n full columns and nothing else.
@@ -26,6 +27,7 @@ entity tb_vga is
         MODE     : natural := 0;
         CAN      : boolean := false;
         REAL_FRAMES : natural := 0;
+        FADE     : natural := 0;                -- bus view: 0 the last trigger, 1..7 all of them (vga_scope)
         PPM_FILE : string  := "sim/vga_frame.ppm"
     );
 end entity tb_vga;
@@ -84,7 +86,7 @@ begin
             faster => '0', slower => slower, hold => hold,
             sc_rx => sc_rx, sc_rxn => sc_rxn, sc_state => sc_state, sc_in_data => sc_in_data,
             sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
-            sc_trig => sc_trig,
+            sc_trig => sc_trig, sc_fade => std_logic_vector(to_unsigned(FADE, 3)),
             pclk => pclk, vga_r => r, vga_g => g, vga_b => b, vga_hs => hs, vga_vs => vs);
 
     rates(0) <= x"12345";      -- BCN / SOF
@@ -322,9 +324,13 @@ begin
                 end case;
                 -- bus view: trace, labels, and the trigger line in the middle (the top line of the
                 -- view is above the trace, so there the middle pixel is the line itself)
+                -- (with FADE the last trigger's trace is white, over the picture of all of them)
                 if y >= SC_Y0 and y < SC_Y0 + sc_body_h(S) then
-                    if px = x"8F8" then n_wave := n_wave + 1; end if;
-                    if px = x"FFF" then n_label := n_label + 1; end if;
+                    if y < SC_Y0 + sc_wave_h(S) + sc_tick_h(S) then
+                        if px = x"8F8" or (FADE /= 0 and px = x"FFF" and y < SC_Y0 + sc_wave_h(S)) then n_wave := n_wave + 1; end if;
+                    elsif px = x"FFF" then
+                        n_label := n_label + 1;
+                    end if;
                     if px = x"FE0" and x = M.h_act / 2 then n_trig := n_trig + 1; end if;
                 end if;
                 -- header: '1' of "10BASE-T1S" / 'C' of "CAN" (top rows 00100 / 01110), yellow
