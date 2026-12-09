@@ -385,12 +385,16 @@ begin
             -- take the bus side's values when they have been the same twice
             x1 <= x_bus; x2 <= x1;
             if x1 = x2 then xs <= x2; end if;
-            on_s  <= xs(39);
-            two_s <= xs(38);
-            ly_s  <= unsigned(xs(37 downto 26));
-            ry_s  <= unsigned(xs(25 downto 14));
-            ln_s  <= xs(13 downto 7);
-            rn_s  <= xs(6 downto 0);
+            -- ... and the bats use them from the next frame on: a bat that moved while the
+            -- picture was being drawn would come out in two pieces
+            on_s <= xs(39);
+            if px_frame = '1' then
+                two_s <= xs(38);
+                ly_s  <= unsigned(xs(37 downto 26));
+                ry_s  <= unsigned(xs(25 downto 14));
+                ln_s  <= xs(13 downto 7);
+                rn_s  <= xs(6 downto 0);
+            end if;
             if two_s = '1' then rbat_y <= ry_s; else rbat_y <= cpu_y; end if;
 
             lfsr <= lfsr(6 downto 0) & (lfsr(7) xor lfsr(5) xor lfsr(4) xor lfsr(3));

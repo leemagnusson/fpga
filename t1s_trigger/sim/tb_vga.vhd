@@ -371,7 +371,8 @@ begin
                & integer'image(n_graph(2)) & " " & integer'image(n_graph(3)) & ", white text pixels " & integer'image(n_text);
         report "bus view: " & integer'image(n_wave) & " trace pixels, " & integer'image(n_label)
                & " label pixels, " & integer'image(n_trig) & " trigger line pixels";
-        if n_wave < 2000 or n_label < 300 or n_trig < 3 * S then
+        -- (the state names alone are about 740 label pixels: the byte boxes must be there too)
+        if n_wave < 2000 or n_label < 300 or (REAL_FRAMES = 0 and n_label < 850) or n_trig < 3 * S then
             report "the bus view is missing something" severity error;
             errors := errors + 1;
         end if;

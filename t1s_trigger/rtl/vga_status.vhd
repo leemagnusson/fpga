@@ -500,6 +500,7 @@ architecture rtl of vga_status is
     signal n_plot, n_first, n_grid : std_logic := '0';
     signal kidx   : natural range 0 to 127 := 0;
     signal kv, kt : unsigned(39 downto 0) := (others => '0');
+    signal kv_r, kt_r : unsigned(39 downto 0) := (others => '0');   -- once more: the table is a block RAM, slow to read
     signal acc    : unsigned(39 downto 0) := (others => '0');   -- threshold of the line, 20 fraction bits
     signal ln_plot, ln_grid : std_logic := '0';
     signal ln_g   : natural range 0 to 3 := 0;
@@ -779,8 +780,11 @@ begin
                 kv <= K(kidx);
                 kt <= KTOP(kidx);
             end if;
+            kv_r <= kv; kt_r <= kt;
+            if hc = H_ACT + 12 then
+                if n_first = '1' then acc <= kt_r; else acc <= acc - kv_r; end if;
+            end if;
             if hc = H_ACT + 11 then
-                if n_first = '1' then acc <= kt; else acc <= acc - kv; end if;
                 ln_plot <= n_plot;
                 ln_grid <= n_plot and n_grid;
                 if g_idx /= 4 then ln_g <= g_idx; end if;

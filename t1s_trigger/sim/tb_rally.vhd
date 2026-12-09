@@ -187,6 +187,7 @@ begin
         ang1 <= 97.0;
         n1_on <= true;
         wait for 2 ms;
+        frames(1);                              -- (the bats take their positions at a frame)
         check(on_o = '1', "one motor sending fast enough does not start the game");
         expect(BAT_X + 2, V / 2, C_LEFT, true, "left bat in the middle at the start");
         column_has(H - BAT_X - 3, C_CPU, seen);
@@ -195,11 +196,13 @@ begin
         -- a quarter of a radian up, then three quarters down (which is past the end of the travel)
         ang1 <= 97.25;
         wait for 1 ms;
+        frames(1);
         expect(BAT_X + 2, V / 2 - TRAVEL / 4, C_LEFT, true, "left bat a quarter of the travel up");
         expect(BAT_X + 2, V / 2 - TRAVEL / 4 - BAT_HH - 4, C_LEFT, false, "above the left bat");
         expect(BAT_X + 2, V / 2 - TRAVEL / 4 + BAT_HH + 4, C_LEFT, false, "below the left bat");
         ang1 <= 96.25;
         wait for 1 ms;
+        frames(1);
         expect(BAT_X + 2, V - RAIL - BAT_HH - 1, C_LEFT, true, "left bat at the bottom end");
         expect(BAT_X + 2, V - RAIL - 2, C_LEFT, true, "left bat reaches the rail");
         ang1 <= 97.0;
@@ -219,6 +222,7 @@ begin
         wait for 2 ms;
         ang2 <= -3.25;
         wait for 1 ms;
+        frames(1);
         expect(H - BAT_X - 3, V / 2 + TRAVEL / 4, C_RIGHT, true, "right bat a quarter of the travel down");
         column_has(H - BAT_X - 3, C_CPU, seen);
         check(not seen, "the machine still has a bat with two motors");

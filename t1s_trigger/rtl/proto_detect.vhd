@@ -33,7 +33,8 @@ entity proto_detect is
         rx_i     : in  std_logic;
         rxn_i    : in  std_logic;
         mode_can : out std_logic := '0';   -- '0': 10BASE-T1S, '1': CAN
-        can_rxd  : out std_logic := '1'    -- the CAN bus level, dominant = '0' (still asynchronous)
+        can_rxd  : out std_logic := '1';   -- the CAN bus level, dominant = '0' (still asynchronous)
+        can_pos  : out std_logic           -- '1': dominant is the line positive (seen on rxn)
     );
 end entity proto_detect;
 
@@ -50,6 +51,7 @@ architecture rtl of proto_detect is
 begin
     mode_can <= is_can;
     can_rxd  <= rx_i when sel_a = '1' else rxn_i;
+    can_pos  <= not sel_a;
 
     process (clk)
         variable fall_a, fall_b : std_logic;

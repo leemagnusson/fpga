@@ -17,12 +17,18 @@
 -- Capture (clk). Every COL_CLKS clocks one word goes into a ring of 2048:
 -- lowest and highest line level of the column, decoder state, in-data flag,
 -- a byte if one completed, bit tick. Once half a screen has been recorded
--- the capture waits for trig, records the other half and stops. There are
--- two rings: while one is on screen the next capture goes into the other.
+-- every trigger makes its column the middle of the view, and the capture is
+-- finished when the half after the last trigger is recorded. There are four
+-- rings: the one on screen, the last finished capture, the one recording, and
+-- the one that records next; that last one is written along with the
+-- recording one, so that it already holds the time before its first trigger.
+-- So no trigger is missed, and what is shown is the last trigger whose
+-- second half was complete when the picture was drawn.
 --
--- Display (pclk). At the start of the vertical blanking a finished capture
--- is taken over (the capture side is then free to start again, so the view
--- can change every frame). The new ring is read through once to find the
+-- Display (pclk). At the start of the vertical blanking it asks the capture
+-- side for its last finished capture; that side answers with the ring and
+-- where the trigger is in it, and from then on leaves that ring alone. If
+-- it is a new one, the ring is read through once to find the
 -- runs of equal state and the bytes; the ones wide enough for a label go
 -- into two short lists (start pixel, what to print), centred. While drawing,
 -- a cursor steps through the list of the band the line is in.
@@ -145,7 +151,7 @@ architecture rtl of vga_scope is
     --      [8:4] state, [9] in data, [10] value complete, [42:11] the value, [46:43] its digits,
     --      [47] tick, [48] red tick
     subtype t_word is std_logic_vector(48 downto 0);
-    type t_ram is array (0 to 2**(AW + 1) - 1) of t_word;
+    type t_ram is array (0 to 2**(AW + 2) - 1) of t_word;
     signal ram : t_ram := (others => (others => '0'));
 
     -- capture side
@@ -157,26 +163,50 @@ architecture rtl of vga_scope is
     signal c_bstb, c_tick, c_tred, c_trig : std_logic := '0';
     signal c_val    : std_logic_vector(31 downto 0) := (others => '0');
     signal c_nd     : std_logic_vector(3 downto 0) := (others => '0');
-    type t_cap is (FILL, ARMED, POST, DONE);
+    type t_cap is (FILL, ARMED, POST);
     signal cap      : t_cap := FILL;
     signal widx     : unsigned(AW - 1 downto 0) := (others => '0');
-    signal wbuf     : std_logic := '0';
+    signal cur      : unsigned(1 downto 0) := "00";          -- the ring that records
+    signal nxt      : unsigned(1 downto 0) := "01";          -- the one that takes over (written too)
+    signal dup      : std_logic := '0';
     signal fillc    : natural range 0 to H_ACT := 0;
     signal we       : std_logic := '0';
-    signal wa       : unsigned(AW downto 0) := (others => '0');
+    signal wa       : unsigned(AW + 1 downto 0) := (others => '0');
     signal wd       : t_word := (others => '0');
     signal h_base   : unsigned(AW - 1 downto 0) := (others => '0');
-    signal h_buf, h_can : std_logic := '0';
-    signal rdy      : std_logic := '0';
+    -- the last finished capture
+    signal lat      : unsigned(1 downto 0) := "00";
+    signal lat_base : unsigned(AW - 1 downto 0) := (others => '0');
+    signal lat_can, lat_v : std_logic := '0';
+    signal lat_seq  : unsigned(3 downto 0) := (others => '0');
+    -- what the display was given (held while it reads it), and the ring it shows
+    signal s_buf    : unsigned(1 downto 0) := "00";
+    signal s_base   : unsigned(AW - 1 downto 0) := (others => '0');
+    signal s_can    : std_logic := '0';
+    signal s_seq    : unsigned(3 downto 0) := (others => '0');
+    signal disp     : unsigned(1 downto 0) := "00";
+    signal disp_v   : std_logic := '0';
+    signal frozen   : std_logic := '0';
     signal a0, a1   : std_logic := '0';
     attribute ASYNC_REG of a0, a1 : signal is "TRUE";
+
+    -- a ring that is none of three
+    function other(a, b, c : unsigned(1 downto 0)) return unsigned is
+    begin
+        for i in 0 to 3 loop
+            if i /= to_integer(a) and i /= to_integer(b) and i /= to_integer(c) then return to_unsigned(i, 2); end if;
+        end loop;
+        return "00";
+    end function;
 
     -- display side
     signal y0, y1   : std_logic := '0';
     attribute ASYNC_REG of y0, y1 : signal is "TRUE";
-    signal ack      : std_logic := '0';
+    signal req      : std_logic := '0';
     signal d_base   : unsigned(AW - 1 downto 0) := (others => '0');
-    signal d_buf, d_can : std_logic := '0';
+    signal d_buf    : unsigned(1 downto 0) := "00";
+    signal d_can    : std_logic := '0';
+    signal d_seq    : unsigned(3 downto 0) := (others => '0');
     signal d_valid  : std_logic := '0';                      -- there has been a capture
     signal saddr    : unsigned(AW - 1 downto 0) := (others => '0');
     signal q1, q2   : t_word := (others => '0');
@@ -191,6 +221,10 @@ architecture rtl of vga_scope is
     type t_list is array (0 to 127) of t_ent;
     signal lst_st, lst_by : t_list := (others => (others => '0'));
     signal n_st, n_by : unsigned(7 downto 0) := (others => '0');
+    signal p_go, q_go : std_logic := '0';
+    signal p_len, p_start : unsigned(AW downto 0) := (others => '0');
+    signal p_pay    : std_logic_vector(35 downto 0) := (others => '0');
+    signal q_ent    : t_ent := (others => '0');
 
     -- per line
     signal row_wave, row_tick, row_st, row_by : std_logic := '0';
@@ -219,6 +253,7 @@ architecture rtl of vga_scope is
     signal st_prev  : std_logic_vector(4 downto 0) := (others => '0');
     signal data_prev : std_logic := '0';
 begin
+    assert COL_CLKS >= 2 report "vga_scope: a column must be two clocks or more (it is written twice)" severity failure;
     assert H_ACT <= 2**AW report "vga_scope: the rings are narrower than the screen" severity failure;
     assert sc_body_h(SCALE) < 256 report "vga_scope: too tall" severity failure;
 
@@ -229,25 +264,50 @@ begin
         variable lv  : unsigned(1 downto 0);
         variable mn, mx : unsigned(1 downto 0);
         variable col_end : boolean;
+        variable v_disp  : unsigned(1 downto 0);
+        variable v_dv    : std_logic;
+        variable hit     : boolean;
     begin
         if rising_edge(clk) then
             r0 <= rx_i; r1 <= r0; n0 <= rxn_i; n1 <= n0;
-            a0 <= ack; a1 <= a0;
+            a0 <= req; a1 <= a0;
+
+            -- the display asks: give it the last finished capture, and keep off that ring
+            v_disp := disp; v_dv := disp_v;
+            if a1 = '1' and frozen = '0' then
+                s_buf <= lat; s_base <= lat_base; s_can <= lat_can; s_seq <= lat_seq;
+                if lat_v = '1' then v_disp := lat; v_dv := '1'; end if;
+                frozen <= '1';
+            elsif a1 = '0' then
+                frozen <= '0';
+            end if;
+            disp <= v_disp; disp_v <= v_dv;
+
             if n1 = '0' then lv := "10"; elsif r1 = '0' then lv := "00"; else lv := "01"; end if;
 
             -- a column: the levels seen (the last of the column before included, so that an
-            -- edge between two columns still draws as one), and what happened in it
+            -- edge between two columns still draws as one), and what happened in it. It is
+            -- written twice: into the ring that records, and into the one that takes over
+            -- when a capture is finished, which so has the time before its first trigger too
             mn := lmin; mx := lmax;
             if lv < mn then mn := lv; end if;
             if lv > mx then mx := lv; end if;
             col_end := ccnt = COL_CLKS - 1;
-            we <= '0';
+            we  <= '0';
+            dup <= '0';
+            if dup = '1' then
+                we <= '1';
+                wa <= nxt & wa(AW - 1 downto 0);
+            end if;
             if col_end then
                 ccnt <= 0;
                 wd <= ((tick and tick_red) or c_tred) & (tick or c_tick) & c_nd & c_val & (val_stb or c_bstb) & in_data & state
                       & std_logic_vector(mx) & std_logic_vector(mn);
                 if val_stb = '1' then wd(46 downto 11) <= nd & val; end if;
-                wa <= wbuf & widx;
+                wa   <= cur & widx;
+                we   <= '1';
+                dup  <= '1';
+                widx <= widx + 1;
                 lmin <= lv; lmax <= lv;
                 c_bstb <= '0'; c_tick <= '0'; c_tred <= '0';
             else
@@ -256,42 +316,42 @@ begin
                 if val_stb = '1' then c_bstb <= '1'; c_val <= val; c_nd <= nd; end if;
                 if tick = '1' then c_tick <= '1'; c_tred <= tick_red; end if;
             end if;
-            if trig = '1' then c_trig <= '1'; end if;
 
+            -- triggers: each one makes its column the middle of the view. The capture is
+            -- finished when the half after the last trigger is in; another trigger before
+            -- that just moves the middle
+            hit := col_end and (trig = '1' or c_trig = '1');
+            if col_end then
+                c_trig <= '0';
+            elsif trig = '1' then
+                c_trig <= '1';
+            end if;
             case cap is
-                when FILL =>                        -- half a screen before a trigger counts
+                when FILL =>                        -- after power-up: half a screen before a trigger counts
                     c_trig <= '0';
                     if col_end then
-                        we <= '1'; widx <= widx + 1;
                         if fillc = HALF then cap <= ARMED; else fillc <= fillc + 1; end if;
                     end if;
-                when ARMED =>
-                    if col_end then
-                        we <= '1'; widx <= widx + 1;
-                        if trig = '1' or c_trig = '1' then
-                            -- this column is the middle of the screen
-                            h_base <= widx - to_unsigned(HALF, AW);
-                            fillc  <= 0;
-                            cap    <= POST;
-                        end if;
-                    end if;
-                when POST =>
-                    if col_end then
-                        we <= '1'; widx <= widx + 1;
-                        if fillc = H_ACT - HALF - 2 then
-                            cap   <= DONE;
-                            h_buf <= wbuf;
-                            h_can <= mode_can;
-                            rdy   <= not rdy;       -- (h_base, h_buf, h_can hold until the display has them)
+                when ARMED | POST =>
+                    if hit then
+                        h_base <= widx - to_unsigned(HALF, AW);
+                        fillc  <= 0;
+                        cap    <= POST;
+                    elsif cap = POST and col_end then
+                        if fillc = H_ACT - HALF + 1 then
+                            -- finished: this ring is the last capture now, the other one records,
+                            -- and a ring that is neither of them nor on screen comes next
+                            lat      <= cur;
+                            lat_base <= h_base;
+                            lat_can  <= mode_can;
+                            lat_seq  <= lat_seq + 1;
+                            lat_v    <= '1';
+                            cur      <= nxt;
+                            if v_dv = '1' then nxt <= other(cur, nxt, v_disp); else nxt <= other(cur, nxt, cur); end if;
+                            cap      <= ARMED;
                         else
                             fillc <= fillc + 1;
                         end if;
-                    end if;
-                when DONE =>
-                    if a1 = rdy then                -- taken over: record the next one in the other ring
-                        wbuf  <= not wbuf;
-                        fillc <= 0;
-                        cap   <= FILL;
                     end if;
             end case;
         end if;
@@ -312,7 +372,7 @@ begin
     process (pclk)
     begin
         if rising_edge(pclk) then
-            q1 <= ram(to_integer(unsigned'(d_buf & saddr)));
+            q1 <= ram(to_integer(d_buf & saddr));
             q2 <= q1;
         end if;
     end process;
@@ -333,16 +393,24 @@ begin
         variable mn, mx : unsigned(1 downto 0);
     begin
         if rising_edge(pclk) then
+            p_go <= '0';
+            q_go <= '0';
+
             -- ---- take over a finished capture, in the vertical blanking ----------------
-            y0 <= rdy; y1 <= y0;
+            y0 <= frozen; y1 <= y0;
             scan_go <= '0';
-            if frame_start = '1' and y1 /= ack then
-                d_base  <= h_base;
-                d_buf   <= h_buf;
-                d_can   <= h_can;
-                d_valid <= '1';
-                ack     <= y1;
-                scan_go <= '1';
+            if frame_start = '1' then
+                req <= '1';
+            elsif req = '1' and y1 = '1' then
+                req <= '0';                         -- (s_* hold still while the request is up)
+                if s_seq /= d_seq then
+                    d_base  <= s_base;
+                    d_buf   <= s_buf;
+                    d_can   <= s_can;
+                    d_seq   <= s_seq;
+                    d_valid <= '1';
+                    scan_go <= '1';
+                end if;
             end if;
 
             -- ---- read address: along the line, or along the whole capture for the scan ---
@@ -391,13 +459,11 @@ begin
                 -- column in which the byte completes
                 if sx_2 /= H_ACT then
                     if w(10) = '1' and by_open = '1' then
-                        len := sx_2 - by_start + 1;
-                        txt := CHW * to_integer(unsigned(w(46 downto 43)));
-                        if len >= txt + 2 and n_by /= 127 then
-                            lst_by(to_integer(n_by(6 downto 0))) <=
-                                std_logic_vector(resize(by_start + shift_right(len - txt, 1), 11)) & w(46 downto 11);
-                            n_by <= n_by + 1;
-                        end if;
+                        -- (the label is worked out over the next two clocks, see below)
+                        p_go    <= '1';
+                        p_len   <= sx_2 - by_start + 1;
+                        p_start <= by_start;
+                        p_pay   <= w(46 downto 11);
                         by_start <= sx_2 + 1;
                         by_open  <= w(9);
                     elsif w(9) = '1' and by_open = '0' then
@@ -407,6 +473,17 @@ begin
                         by_open <= '0';
                     end if;
                 end if;
+            end if;
+
+            -- a box that just closed: does its text fit, and where does it start
+            if p_go = '1' then
+                txt := CHW * to_integer(unsigned(p_pay(35 downto 32)));
+                if p_len >= txt + 2 then q_go <= '1'; end if;
+                q_ent <= std_logic_vector(resize(p_start + shift_right(p_len - txt, 1), 11)) & p_pay;
+            end if;
+            if q_go = '1' and n_by /= 127 then
+                lst_by(to_integer(n_by(6 downto 0))) <= q_ent;
+                n_by <= n_by + 1;
             end if;
 
             -- ---- what this line is ---------------------------------------------------------

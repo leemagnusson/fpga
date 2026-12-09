@@ -15,7 +15,9 @@ entity top is
         OLED_SPI_DIV     : positive := 16;
         G_SIM            : boolean  := false;     -- behavioural clocks / samplers instead of MMCM and ISERDES
         SQI_FLOOR2_X256  : natural  := 0;         -- receiver jitter floor for the SQI+ scale, ns^2 x 256
-        G_VMODE          : natural  := 2          -- VGA mode (vga_pkg): 0 640x480, 1 720p, 2 1080p, 3 1920x2160@30, 4 1280x1024
+        G_VMODE          : natural  := 2;         -- VGA mode (vga_pkg): 0 640x480, 1 720p, 2 1080p, 3 1920x2160@30, 4 1280x1024
+        TERM_CLK_HZ      : positive := 100_000_000;  -- the terminal's idea of a second (shrunk by the simulation)
+        UART_BAUD        : positive := 115_200
     );
     port (
         clk        : in  std_logic;                      -- 100 MHz
@@ -31,8 +33,8 @@ entity top is
         ja3_trig1   : out std_logic;   -- beacon (T1S) / start of frame (CAN)
         ja4_trig2   : out std_logic;   -- level: transmit-opportunity marker (T1S, see t1s_monitor) / data phase (CAN)
         ja7_trig3   : out std_logic;   -- any error
-        ja8_de      : out std_logic;   -- RS-485 driver enable (kept off)
-        ja9_txd     : out std_logic;   -- RS-485 driver data (unused)
+        ja8_de      : out std_logic;   -- RS-485 driver enable: high while the terminal drives a dominant CAN bit
+        ja9_txd     : out std_logic;   -- RS-485 driver data: which way dominant is on this bus
         ja10_rxn    : in  std_logic;   -- receiver U2 output (low: line positive)
         -- Pmod JB (Digilent Pmod OLEDrgb)
         jb1_cs      : out std_logic;
@@ -44,7 +46,11 @@ entity top is
         jb10_pmoden : out std_logic;
         -- VGA connector: status screen
         vga_r, vga_g, vga_b : out std_logic_vector(3 downto 0);
-        vga_hs, vga_vs      : out std_logic
+        vga_hs, vga_vs      : out std_logic;
+        -- terminal: keyboard on the USB socket (arrives as PS/2), and the USB serial port
+        ps2_clk, ps2_data   : in  std_logic := '1';
+        uart_rxd            : in  std_logic := '1';
+        uart_txd            : out std_logic
     );
 end entity top;
 
@@ -116,6 +122,44 @@ architecture rtl of top is
     signal px_x, px_y : unsigned(11 downto 0);
     signal px_frame, game_on : std_logic;
     signal game_rgb  : std_logic_vector(11 downto 0);
+    -- the terminal
+    constant TERM_S    : positive := VMODES(G_VMODE).h_act / 640;
+    function term_rows_f return positive is
+        variable r : positive := VMODES(G_VMODE).v_act / (16 * TERM_S);
+    begin
+        if r > 32 then return 32; else return r; end if;
+    end function;
+    constant TERM_ROWS : positive := term_rows_f;
+    signal can_pos   : std_logic;
+    signal c_idle, c_ack_dom : std_logic;
+    signal kb_key, ser_key, ser_raw, key : std_logic_vector(7 downto 0);
+    signal kb_stb, ser_stb, ser_raw_stb, key_stb : std_logic;
+    signal kb_dvorak : std_logic;
+    signal t_we      : std_logic;
+    signal t_addr    : std_logic_vector(11 downto 0);
+    signal t_data, t_ch : std_logic_vector(7 downto 0);
+    signal t_ch_stb  : std_logic;
+    signal t_top, t_crow : std_logic_vector(4 downto 0);
+    signal t_ccol    : std_logic_vector(6 downto 0);
+    signal term_on, term_ack : std_logic;
+    signal term_rgb  : std_logic_vector(11 downto 0);
+    signal ktx_go, ktx_done, ktx_ok, ktx_dom, ktx_active : std_logic;
+    signal ktx_id    : std_logic_vector(10 downto 0);
+    signal ktx_dlc    : std_logic_vector(3 downto 0);
+    signal ktx_addr   : std_logic_vector(5 downto 0);
+    signal ktx_data   : std_logic_vector(7 downto 0);
+    signal ovl_on    : std_logic;
+    signal n_sof, n_good, n_err, n_nak, n_ackd : unsigned(31 downto 0) := (others => '0');
+    signal ack_d     : std_logic := '0';
+    signal tx_why    : std_logic_vector(15 downto 0);
+    signal t_stats   : std_logic_vector(255 downto 0);
+    signal kb_raw    : std_logic_vector(63 downto 0);
+    signal plot_on, plot_clr, smp_stb, lab_we, plot_area : std_logic;
+    signal smp       : std_logic_vector(127 downto 0);
+    signal lab_addr, lab_data : std_logic_vector(7 downto 0);
+    signal pstats    : std_logic_vector(383 downto 0);
+    signal plot_rgb  : std_logic_vector(11 downto 0);
+    signal ovl_rgb   : std_logic_vector(11 downto 0);
     signal pclk      : std_logic;
     signal disp_val  : std_logic_vector(15 downto 0);
     signal disp_dp   : std_logic_vector(3 downto 0);
@@ -158,7 +202,7 @@ begin
 
     -- ---- which bus is it, and the CAN FD decoder ---------------------------
     u_det : entity work.proto_detect
-        port map (clk => clk, rx_i => rx_p, rxn_i => rxn_p, mode_can => mode_can, can_rxd => can_rxd);
+        port map (clk => clk, rx_i => rx_p, rxn_i => rxn_p, mode_can => mode_can, can_rxd => can_rxd, can_pos => can_pos);
 
     u_can : entity work.canfd_rx
         port map (
@@ -170,7 +214,8 @@ begin
             fdf => open, brs => open, dlc => open,
             dbg_state => c_state, in_data => c_in_data, rx_byte => c_byte, rx_byte_stb => c_byte_stb,
             bit_stb => c_bit_stb, bit_stuff => c_bit_stuff,
-            fld => c_fld, fld_val => c_fld_val, fld_nd => c_fld_nd, fld_stb => c_fld_stb);
+            fld => c_fld, fld_val => c_fld_val, fld_nd => c_fld_nd, fld_stb => c_fld_stb,
+            idle => c_idle, ack_dom => c_ack_dom);
 
     -- the four ID switches are compared with the low four bits of the identifier
     c_idlow <= c_id(3 downto 0) when c_ide = '1' else c_id(21 downto 18);
@@ -225,8 +270,17 @@ begin
     end process;
     u_trig3 : entity work.pulse_stretch generic map (LEN => 10) port map (clk, any_err,   ja7_trig3);
 
-    ja8_de       <= '0';
-    ja9_txd      <= '0';
+    -- The tap's RS-485 driver as a CAN transmitter: enabled for a dominant bit, off (bus
+    -- released) for a recessive one. Its data pin sets which way it drives, to match the
+    -- way dominant looks on this bus. Dominant bits come from the terminal's frames and,
+    -- if switched on there, the acknowledge of other nodes' frames.
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            ja8_de  <= mode_can and (ktx_dom or (c_ack_dom and term_ack and not ktx_active));
+            ja9_txd <= can_pos;
+        end if;
+    end process;
 
     -- ---- LEDs ----------------------------------------------------------------
     g_led : for i in 0 to 9 generate
@@ -398,6 +452,72 @@ begin
                   sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
                   sc_in_fld => sc_in_fld, sc_fld_val => c_fld_val, sc_fld_nd => c_fld_nd, sc_fld_stb => sc_fld_stb,
                   sc_trig => trig_hit,
-                  px_x => px_x, px_y => px_y, px_frame => px_frame, ovl_on => game_on, ovl_rgb => game_rgb,
+                  px_x => px_x, px_y => px_y, px_frame => px_frame, ovl_on => ovl_on, ovl_rgb => ovl_rgb,
                   pclk => pclk, vga_r => vga_r, vga_g => vga_g, vga_b => vga_b, vga_hs => vga_hs, vga_vs => vga_vs);
+
+    -- ---- terminal (see term.vhd) ----------------------------------------------------
+    u_kbd : entity work.ps2_kbd
+        port map (clk => clk, ps2_clk => ps2_clk, ps2_data => ps2_data, dvorak => kb_dvorak, key => kb_key, key_stb => kb_stb, raw => kb_raw);
+    u_uart : entity work.uart
+        generic map (CLK_HZ => C_CLK_HZ, BAUD => UART_BAUD, FIFO_AW => 13)
+        port map (clk => clk, rxd => uart_rxd, txd => uart_txd, rx => ser_raw, rx_stb => ser_raw_stb,
+                  tx => t_ch, tx_stb => t_ch_stb);
+    u_ansi : entity work.ansi_keys
+        generic map (GAP => TERM_CLK_HZ / 50)
+        port map (clk => clk, rx => ser_raw, rx_stb => ser_raw_stb, key => ser_key, key_stb => ser_stb);
+    key     <= kb_key when kb_stb = '1' else ser_key;
+    key_stb <= kb_stb or ser_stb;
+
+    u_term : entity work.term
+        generic map (CLK_HZ => TERM_CLK_HZ, ROWS => TERM_ROWS)
+        port map (clk => clk, key => key, key_stb => key_stb,
+                  scr_we => t_we, scr_addr => t_addr, scr_data => t_data,
+                  top_row => t_top, cur_row => t_crow, cur_col => t_ccol, on_o => term_on,
+                  out_ch => t_ch, out_stb => t_ch_stb,
+                  mode_can => mode_can, rx_byte => c_byte, rx_byte_stb => c_byte_stb, rx_sof => c_sof, rx_ok => c_ok,
+                  rx_id => c_id(28 downto 18), rx_ide => c_ide,
+                  tx_go => ktx_go, tx_id => ktx_id, tx_dlc => ktx_dlc, tx_addr => ktx_addr, tx_data => ktx_data,
+                  tx_done => ktx_done, tx_ok => ktx_ok, ack_en => term_ack, dvorak => kb_dvorak,
+                  plot_on => plot_on, plot_clr => plot_clr, smp => smp, smp_stb => smp_stb,
+                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats, stats => t_stats);
+
+    u_tx : entity work.canfd_tx
+        port map (clk => clk, en => mode_can, rxd => can_rxd, bus_idle => c_idle,
+                  go => ktx_go, id => ktx_id, dlc => ktx_dlc, d_addr => ktx_addr, d_in => ktx_data,
+                  busy => open, active => ktx_active, done => ktx_done, ok => ktx_ok, dom => ktx_dom, why => tx_why);
+
+    u_vterm : entity work.vga_term
+        generic map (H_ACT => VMODES(G_VMODE).h_act, V_ACT => VMODES(G_VMODE).v_act, ROWS => TERM_ROWS)
+        port map (clk => clk, scr_we => t_we, scr_addr => t_addr, scr_data => t_data,
+                  top_row => t_top, cur_row => t_crow, cur_col => t_ccol,
+                  pclk => pclk, px_x => px_x, px_y => px_y, px_frame => px_frame, rgb => term_rgb);
+
+    -- counts for the terminal's /b
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            ack_d <= c_ack_dom and term_ack and not ktx_active;
+            if c_sof = '1' then n_sof <= n_sof + 1; end if;
+            if c_ok = '1' then n_good <= n_good + 1; end if;
+            if (c_crc or c_stuff or c_form) = '1' then n_err <= n_err + 1; end if;
+            if c_nak = '1' then n_nak <= n_nak + 1; end if;
+            if (c_ack_dom and term_ack and not ktx_active) = '1' and ack_d = '0' then n_ackd <= n_ackd + 1; end if;
+        end if;
+    end process;
+    t_stats <= std_logic_vector(n_sof) & std_logic_vector(n_good) & std_logic_vector(n_err) & std_logic_vector(n_nak)
+               & std_logic_vector(n_ackd) & x"0000" & tx_why & kb_raw;
+
+    u_plot : entity work.vga_plot
+        generic map (H_ACT => VMODES(G_VMODE).h_act, V_ACT => VMODES(G_VMODE).v_act,
+                     H_TOT => VMODES(G_VMODE).h_act + VMODES(G_VMODE).h_fp + VMODES(G_VMODE).h_sync + VMODES(G_VMODE).h_bp,
+                     ROWS => TERM_ROWS)
+        port map (clk => clk, clear => plot_clr, smp => smp, smp_stb => smp_stb,
+                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, stats => pstats,
+                  pclk => pclk, px_x => px_x, px_y => px_y, px_frame => px_frame, rgb => plot_rgb, area => plot_area);
+
+    -- the terminal goes over the status screen and the game, and the plot over the
+    -- upper rows of the terminal
+    ovl_on  <= term_on or game_on;
+    ovl_rgb <= plot_rgb when term_on = '1' and plot_on = '1' and plot_area = '1' else
+               term_rgb when term_on = '1' else game_rgb;
 end architecture rtl;
