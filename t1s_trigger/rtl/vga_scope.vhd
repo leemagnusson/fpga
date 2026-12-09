@@ -169,6 +169,7 @@ architecture rtl of vga_scope is
     signal cur      : unsigned(1 downto 0) := "00";          -- the ring that records
     signal nxt      : unsigned(1 downto 0) := "01";          -- the one that takes over (written too)
     signal dup      : std_logic := '0';
+    signal dup_ring : unsigned(1 downto 0) := "01";          -- nxt as it was when the column ended
     signal fillc    : natural range 0 to H_ACT := 0;
     signal we       : std_logic := '0';
     signal wa       : unsigned(AW + 1 downto 0) := (others => '0');
@@ -178,12 +179,12 @@ architecture rtl of vga_scope is
     signal lat      : unsigned(1 downto 0) := "00";
     signal lat_base : unsigned(AW - 1 downto 0) := (others => '0');
     signal lat_can, lat_v : std_logic := '0';
-    signal lat_seq  : unsigned(3 downto 0) := (others => '0');
+    signal lat_new  : std_logic := '0';                      -- the display has not been given it yet
     -- what the display was given (held while it reads it), and the ring it shows
     signal s_buf    : unsigned(1 downto 0) := "00";
     signal s_base   : unsigned(AW - 1 downto 0) := (others => '0');
     signal s_can    : std_logic := '0';
-    signal s_seq    : unsigned(3 downto 0) := (others => '0');
+    signal s_new    : std_logic := '0';
     signal disp     : unsigned(1 downto 0) := "00";
     signal disp_v   : std_logic := '0';
     signal frozen   : std_logic := '0';
@@ -206,7 +207,6 @@ architecture rtl of vga_scope is
     signal d_base   : unsigned(AW - 1 downto 0) := (others => '0');
     signal d_buf    : unsigned(1 downto 0) := "00";
     signal d_can    : std_logic := '0';
-    signal d_seq    : unsigned(3 downto 0) := (others => '0');
     signal d_valid  : std_logic := '0';                      -- there has been a capture
     signal saddr    : unsigned(AW - 1 downto 0) := (others => '0');
     signal q1, q2   : t_word := (others => '0');
@@ -272,10 +272,15 @@ begin
             r0 <= rx_i; r1 <= r0; n0 <= rxn_i; n1 <= n0;
             a0 <= req; a1 <= a0;
 
-            -- the display asks: give it the last finished capture, and keep off that ring
+            -- the display asks: give it the last finished capture, and keep off that ring.
+            -- It is told whether it has had this one before (lat_new), and takes it exactly
+            -- when it has not: so the ring kept free here is always the one it shows. (A
+            -- capture count compared on the display side is not enough: it comes round, and
+            -- then the display stays on a ring that is no longer kept free.)
             v_disp := disp; v_dv := disp_v;
             if a1 = '1' and frozen = '0' then
-                s_buf <= lat; s_base <= lat_base; s_can <= lat_can; s_seq <= lat_seq;
+                s_buf <= lat; s_base <= lat_base; s_can <= lat_can; s_new <= lat_new;
+                lat_new <= '0';                     -- (a capture that finishes in this clock sets it again below)
                 if lat_v = '1' then v_disp := lat; v_dv := '1'; end if;
                 frozen <= '1';
             elsif a1 = '0' then
@@ -296,8 +301,10 @@ begin
             we  <= '0';
             dup <= '0';
             if dup = '1' then
+                -- (dup_ring, not nxt: the column in which a capture finishes belongs in the
+                -- ring that takes over, and nxt has moved on by now)
                 we <= '1';
-                wa <= nxt & wa(AW - 1 downto 0);
+                wa <= dup_ring & wa(AW - 1 downto 0);
             end if;
             if col_end then
                 ccnt <= 0;
@@ -307,6 +314,7 @@ begin
                 wa   <= cur & widx;
                 we   <= '1';
                 dup  <= '1';
+                dup_ring <= nxt;
                 widx <= widx + 1;
                 lmin <= lv; lmax <= lv;
                 c_bstb <= '0'; c_tick <= '0'; c_tred <= '0';
@@ -344,7 +352,7 @@ begin
                             lat      <= cur;
                             lat_base <= h_base;
                             lat_can  <= mode_can;
-                            lat_seq  <= lat_seq + 1;
+                            lat_new  <= '1';
                             lat_v    <= '1';
                             cur      <= nxt;
                             if v_dv = '1' then nxt <= other(cur, nxt, v_disp); else nxt <= other(cur, nxt, cur); end if;
@@ -403,11 +411,10 @@ begin
                 req <= '1';
             elsif req = '1' and y1 = '1' then
                 req <= '0';                         -- (s_* hold still while the request is up)
-                if s_seq /= d_seq then
+                if s_new = '1' then
                     d_base  <= s_base;
                     d_buf   <= s_buf;
                     d_can   <= s_can;
-                    d_seq   <= s_seq;
                     d_valid <= '1';
                     scan_go <= '1';
                 end if;
