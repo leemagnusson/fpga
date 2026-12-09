@@ -270,8 +270,12 @@ Asked for on 2026-12-09, none of it in the design yet:
    its ground (the usual CAN range) and survives -58 to +58 V on the bus pins
    without working there (figures from memory of the data sheet, DS20005514:
    check before relying on them). No transceiver on a shared ground gets to
-   50 V: the widest are about +-30 V (TI TCAN1042 family, per TI's product
-   page), and those stop at 5 Mbit/s. A ground offset of 50 V needs
+   50 V: the widest are about +-30 V. The 3.3 V parts of item 1 are among
+   them (TCAN3413/TCAN3414: receiver common-mode input +-30 V, bus fault
+   protection +-58 V, per TI's product page; the 58 V is again what they
+   survive, not where they work), so that change alone would take the buses
+   from about +-12 V to about +-30 V. The TCAN1042 family has +-30 V too but
+   stops at 5 Mbit/s. A ground offset of 50 V needs
    isolated buses: an isolated CAN FD transceiver with its own supply (Analog
    Devices ADM3055E class, 12 Mbit/s; TI ISO1042 is 5 Mbit/s), or a digital
    isolator and an isolated 5 V supply in front of today's part. Both are
