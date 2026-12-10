@@ -1,4 +1,5 @@
-# Open-source build checks that run on GitHub-hosted runners for every push.
+# Open-source build checks that run on GitHub-hosted runners for pull requests
+# and for main, when the change touches something they read (ci/changed.sh).
 # Vivado is not available there, so this uses GHDL + Yosys (hdlc/ghdl:yosys
 # image from https://github.com/hdl/containers) to synthesise each project for
 # Artix-7 and run the simulations. See ci/check.sh for the details.
@@ -9,12 +10,41 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 jobs:
+  # Which builds this change needs: see ci/changed.sh.
+  changes:
+    name: Select builds
+    runs-on: ubuntu-latest
+    outputs:
+      check: ${{ steps.select.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select by the files changed
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) range="$PR_BASE...$PR_HEAD" ;;
+            push)         range="$BEFORE..$AFTER" ;;
+            *)            range=--all ;;   # started by hand: everything
+          esac
+          ci/changed.sh "$range" | tee -a "$GITHUB_OUTPUT"
+
   opensource:
     name: GHDL + Yosys build checks
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
     runs-on: ubuntu-latest
     container: hdlc/ghdl:yosys
     steps:

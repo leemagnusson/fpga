@@ -10,16 +10,22 @@
 #   2. Set the repository variable VIVADO_RUNNER to "true"
 #      (Settings -> Secrets and variables -> Actions -> Variables).
 # Until VIVADO_RUNNER is set the job is skipped, so it never queues forever.
+#
+# It runs for pull requests and for main, and builds only the projects whose
+# files the change touches: ci/changed.sh decides, and holds the list of
+# projects. Started by hand (workflow_dispatch) it builds them all.
 name: Vivado build
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 jobs:
-  implement:
-    name: Vivado ${{ matrix.project }}${{ matrix.board && format(' ({0})', matrix.board) || '' }}
+  # Which builds this change needs: see ci/changed.sh.
+  changes:
+    name: Select builds
     # Self-hosted runners execute whatever a PR contains, so never run this for
     # pull requests from forks of this (public) repo. Pushes and same-repo PRs
     # are fine.
@@ -27,19 +33,41 @@ jobs:
       vars.VIVADO_RUNNER == 'true' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      vivado: ${{ steps.select.outputs.vivado }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select by the files changed
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) range="$PR_BASE...$PR_HEAD" ;;
+            push)         range="$BEFORE..$AFTER" ;;
+            *)            range=--all ;;   # started by hand: everything
+          esac
+          ci/changed.sh "$range" | tee -a "$GITHUB_OUTPUT"
+
+  implement:
+    name: Vivado ${{ matrix.project }}${{ matrix.board && format(' ({0})', matrix.board) || '' }}
+    # Skipped with "changes" (no runner, or a fork's pull request) and when the
+    # change needs no build.
+    needs: changes
+    if: needs.changes.outputs.vivado != '[]'
     runs-on: [self-hosted, vivado]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { project: bml1/ch4,       name: ch4 }
-          - { project: bml1/ch5,       name: ch5 }
-          - { project: bml1/seg,       name: seg }
-          - { project: bml1/seg2,      name: seg2 }
-          - { project: litefury_canfd, name: litefury_canfd }
-          # the same project built for the artix_m2_canfd card (four CAN cores)
-          - { project: litefury_canfd, name: artix_m2_canfd, board: artix_m2 }
-          - { project: t1s_trigger,    name: t1s_trigger }
+        # entries of BUILDS in ci/changed.sh: project, name, board
+        include: ${{ fromJSON(needs.changes.outputs.vivado) }}
     env:
       # go.tcl skips program.tcl (board programming) when CI is set.
       CI: "true"
