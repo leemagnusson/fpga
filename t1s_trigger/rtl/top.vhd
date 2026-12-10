@@ -16,6 +16,8 @@ entity top is
         G_SIM            : boolean  := false;     -- behavioural clocks / samplers instead of MMCM and ISERDES
         SQI_FLOOR2_X256  : natural  := 0;         -- receiver jitter floor for the SQI+ scale, ns^2 x 256
         G_VMODE          : natural  := 2;         -- VGA mode (vga_pkg): 0 640x480, 1 720p, 2 1080p, 3 1920x2160@30, 4 1280x1024
+        G_SC_RING_AW     : positive := 12;        -- bus view: its recording is 2**this columns; more lets triggers come
+                                                  -- closer together for longer before one is dropped (vga_scope)
         TERM_CLK_HZ      : positive := 100_000_000;  -- the terminal's idea of a second (shrunk by the simulation)
         UART_BAUD        : positive := 115_200
     );
@@ -155,6 +157,8 @@ architecture rtl of top is
     signal t_stats   : std_logic_vector(255 downto 0);
     signal kb_raw    : std_logic_vector(63 downto 0);
     signal plot_on, plot_clr, smp_stb, lab_we, plot_area : std_logic;
+    signal sc_fade   : std_logic_vector(2 downto 0);
+    signal sc_clear  : std_logic;
     signal smp       : std_logic_vector(127 downto 0);
     signal lab_addr, lab_data : std_logic_vector(7 downto 0);
     signal pstats    : std_logic_vector(383 downto 0);
@@ -443,7 +447,7 @@ begin
         port map (clk_in => clk, pclk => pclk, locked => open);
 
     u_vga : entity work.vga_status
-        generic map (MODE => G_VMODE, CLK_HZ => C_CLK_HZ)
+        generic map (MODE => G_VMODE, CLK_HZ => C_CLK_HZ, SC_RING_AW => G_SC_RING_AW)
         port map (clk => clk, sw => sw, plca_synced => plca_synced, mode_can => mode_can,
                   rates => rates, sqi_last => sqi_last, sqi_min => sqi_min_1s, sqi => sqi, sqi_valid => sqi_valid,
                   ev_good => cond(4), ev_start => cond(0), ev_err => any_err, activity => activity,
@@ -451,7 +455,7 @@ begin
                   sc_rx => rx_p, sc_rxn => rxn_p, sc_state => sc_state, sc_in_data => sc_in_data,
                   sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
                   sc_in_fld => sc_in_fld, sc_fld_val => c_fld_val, sc_fld_nd => c_fld_nd, sc_fld_stb => sc_fld_stb,
-                  sc_trig => trig_hit,
+                  sc_trig => trig_hit, sc_fade => sc_fade, sc_clear => sc_clear,
                   px_x => px_x, px_y => px_y, px_frame => px_frame, ovl_on => ovl_on, ovl_rgb => ovl_rgb,
                   pclk => pclk, vga_r => vga_r, vga_g => vga_g, vga_b => vga_b, vga_hs => vga_hs, vga_vs => vga_vs);
 
@@ -479,7 +483,8 @@ begin
                   tx_go => ktx_go, tx_id => ktx_id, tx_dlc => ktx_dlc, tx_addr => ktx_addr, tx_data => ktx_data,
                   tx_done => ktx_done, tx_ok => ktx_ok, ack_en => term_ack, dvorak => kb_dvorak,
                   plot_on => plot_on, plot_clr => plot_clr, smp => smp, smp_stb => smp_stb,
-                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats, stats => t_stats);
+                  lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats, stats => t_stats,
+                  fade => sc_fade, fade_clr => sc_clear);
 
     u_tx : entity work.canfd_tx
         port map (clk => clk, en => mode_can, rxd => can_rxd, bus_idle => c_idle,

@@ -21,6 +21,11 @@
 --                       plots over the upper part of the screen, one sample per column; again to stop
 --   /g 20               the same at 20 samples a second (1, 2, 5, 10 ... 1000; 100 to begin with)
 --   /k                  keyboard layout: Dvorak (the default) / QWERTY
+--   /f 4                bus view of the status screen: show every trigger, not only the last, each
+--                       fading away (1: after a frame .. 6: slowly; 7: never; 0: the last trigger
+--                       only). At power-up it is 3 (DEF_FADE). Any /f with a number starts the
+--                       picture afresh
+--   /f                  the list of those settings
 --   /b                  bus counts: frame starts, good, errors, no acknowledge, acknowledges given,
 --                       and why the last send failed
 --   /h                  this list
@@ -60,7 +65,8 @@ entity term is
     generic (
         CLK_HZ : positive := 100_000_000;
         ROWS   : positive := 22;                -- text rows on screen, at most 32
-        COLS   : positive := 80
+        COLS   : positive := 80;
+        DEF_FADE : natural range 0 to 7 := 3    -- the bus view's fade setting at power-up (/f)
     );
     port (
         clk      : in  std_logic;
@@ -107,6 +113,9 @@ entity term is
         pstats   : in  std_logic_vector(383 downto 0) := (others => '0');   -- per strip: last, lowest, highest
         -- eight numbers for /b, printed in hex
         stats    : in  std_logic_vector(255 downto 0) := (others => '0');
+        -- bus view (vga_scope): how it fades, and a pulse to start its picture again
+        fade     : out std_logic_vector(2 downto 0);
+        fade_clr : out std_logic := '0';
         keylog   : out std_logic_vector(63 downto 0)     -- the last eight keys taken, newest in the low byte
     );
 end entity term;
@@ -127,6 +136,7 @@ architecture rtl of term is
         "/a          acknowledge frames on/off" & LF &
         "/g  /g 20   graph of jpos, iq, vel, tq on/off; at 20 samples/s (1..1000)" & LF &
         "/k          keyboard Dvorak / QWERTY" & LF &
+        "/f 4        bus view: all triggers, fading (0 last only .. 7 never); /f lists" & LF &
         "/b          bus counts: starts, good, errors, no ack, acks given, last send failure;" & LF &
         "            then the last eight keyboard scan codes, and the last eight keys taken" & LF &
         "arrows      earlier lines, edit the line" & LF &
@@ -161,11 +171,17 @@ architecture rtl of term is
     constant T_GLO    : string := "   [" & NUL;
     constant T_GTO    : string := " .. " & NUL;
     constant T_GHI    : string := "]                        " & NUL;
+    constant T_FADE   : string :=
+        "/f 0  the last trigger only    /f 1  all triggers of a frame" & LF &
+        "/f 3  at power-up" & LF &
+        "/f 2..6  all triggers; one is gone after 4, 16, 64, 256, 1024 frames" & LF &
+        "/f 7  all triggers, never fading (/f 7 again starts afresh)" & LF & NUL;
+    constant T_FADEOK : string := "bus view fade set (Esc: status screen)" & LF & NUL;
 
     constant ROM_TXT : string := T_BANNER & T_HELP & T_CAN & T_T1S & T_PROMPT & T_NODE & T_NOSEND & T_WHAT & T_RANGE
                                  & T_ACKON & T_ACKOFF & T_SENT & T_OVF & T_NAN
                                  & T_L0 & T_L1 & T_L2 & T_L3 & T_L4 & T_L5 & T_L6 & T_PAD & T_WAITK & T_DVORAK & T_QWERTY
-                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI;
+                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI & T_FADE & T_FADEOK;
     constant A_BANNER : natural := 0;
     constant A_HELP   : natural := A_BANNER + T_BANNER'length;
     constant A_CAN    : natural := A_HELP + T_HELP'length;
@@ -195,6 +211,8 @@ architecture rtl of term is
     constant A_GLO    : natural := A_G0 + 4 * T_G0'length;
     constant A_GTO    : natural := A_GLO + T_GLO'length;
     constant A_GHI    : natural := A_GTO + T_GTO'length;
+    constant A_FADE   : natural := A_GHI + T_GHI'length;
+    constant A_FADEOK : natural := A_FADE + T_FADE'length;
     constant ROM_N    : natural := ROM_TXT'length;
     type t_rom is array (0 to 2047) of std_logic_vector(7 downto 0);
     function make_rom return t_rom is
@@ -295,6 +313,8 @@ architecture rtl of term is
     signal smp_due  : std_logic := '0';                                  -- the next MotorStatus is a sample
     signal smp_i    : std_logic := '0';
     signal pgr      : std_logic := '0';                                  -- the number being read is a plot speed
+    signal pfd      : std_logic := '0';                                  -- ... or the bus view's fade setting
+    signal fade_r   : std_logic_vector(2 downto 0) := std_logic_vector(to_unsigned(DEF_FADE, 3));
     signal ptick, ltick : std_logic := '0';                             -- time to ask for a status / to redo the labels
     signal st_rx    : std_logic := '0';                                  -- a MotorStatus of the node went by
     signal st_seen  : std_logic := '0';                                  -- ... since the last time one was due
@@ -397,6 +417,7 @@ begin
     on_o    <= term_on;
     ack_en  <= ack_r;
     dvorak  <= dvorak_r;
+    fade    <= fade_r;
     keylog  <= keylog_r;
     plot_on <= plot_r;
     smp_stb <= smp_i;
@@ -524,6 +545,7 @@ begin
             if enum_t /= 0 then enum_t <= enum_t - 1; end if;
             -- plot: a status request every sample period, the labels five times a second
             plot_clr <= '0'; lab_we <= '0';
+            fade_clr <= '0';
             -- (if somebody else is asking the node often enough, the terminal keeps quiet: two
             -- requests with the same identifier at the same moment would collide)
             if st_rx = '1' then st_seen <= '1'; end if;
@@ -807,6 +829,7 @@ begin
                     pi   <= to_unsigned(2, 7);
                     pint <= '0';
                     pgr  <= '0';
+                    pfd  <= '0';
                     fill_txt <= '0';
                     after_tx <= S_PROMPT;
                     if lin_q = x"6F" or lin_q = x"64" or lin_q = x"63" or lin_q = x"70" or lin_q = x"76" or lin_q = x"74" then
@@ -839,6 +862,12 @@ begin
                                 plot_r   <= not plot_r;
                                 plot_clr <= '1';
                                 if plot_r = '0' then st <= S_GON; else st <= S_PROMPT; end if;
+                            end if;
+                        when x"66" =>                   -- f, or f with the fade setting
+                            if len > 2 then
+                                pint <= '1'; pfd <= '1'; st <= S_NUM;
+                            else
+                                say(A_FADE, S_PROMPT);
                             end if;
                         when x"6B" =>                   -- k
                             dvorak_r <= not dvorak_r;
@@ -910,6 +939,14 @@ begin
                 when S_NUMX =>
                     if pany = '0' or pi < len then          -- no number, or something after it
                         say(A_WHAT, S_PROMPT);
+                    elsif pint = '1' and pfd = '1' then
+                        if pv < 8 then
+                            fade_r   <= std_logic_vector(pv(2 downto 0));
+                            fade_clr <= '1';
+                            say(A_FADEOK, S_PROMPT);
+                        else
+                            say(A_RANGE, S_PROMPT);
+                        end if;
                     elsif pint = '1' and pgr = '1' then
                         -- plot speed: the next step of 1, 2, 5 at or below what was asked
                         if    pv >= 1000 then pper <= CLK_HZ / 1000 - 1;

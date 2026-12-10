@@ -7,16 +7,23 @@ set_part $device
 source top_rtl_list.tcl
 
 read_xdc ./constraints/${design_name}_timing.xdc
-# VMODE in the environment picks the VGA mode (see rtl/vga_pkg.vhd); default 1080p
-if {[info exists ::env(VMODE)]} {
-    synth_design -top $design_name -part $device -generic G_VMODE=$::env(VMODE)
-} else {
-    synth_design -top $design_name -part $device
-}
+# From the environment: VMODE picks the VGA mode (see rtl/vga_pkg.vhd; default 1080p), and
+# SC_RING_AW the depth of the bus view's recording, 2**n columns (rtl/vga_scope.vhd; default 12)
+set generics {}
+if {[info exists ::env(VMODE)]}      { lappend generics -generic G_VMODE=$::env(VMODE) }
+if {[info exists ::env(SC_RING_AW)]} { lappend generics -generic G_SC_RING_AW=$::env(SC_RING_AW) }
+synth_design -top $design_name -part $device {*}$generics
 read_xdc ./constraints/${design_name}_physical.xdc
 opt_design
 place_design
 route_design
+# Now and then the router leaves a few tens of ps of hold violation (a block RAM address pin
+# next to its register, on the 148.5 MHz pixel clock). Fix what is left and route again.
+if {[get_property SLACK [get_timing_paths -hold]] < 0} {
+    puts "hold violations after routing: fixing"
+    phys_opt_design -hold_fix
+    route_design
+}
 write_checkpoint -force routed_design
 
 set rep_dir ./reports

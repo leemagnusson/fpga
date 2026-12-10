@@ -7,3 +7,4 @@ sim/*.svg
 sim/term_frame.ppm
 sim/plot_frame.ppm
 tight_setup_hold_pins.txt
+sim/vga_fade.ppm

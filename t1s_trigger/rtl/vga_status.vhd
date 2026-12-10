@@ -19,7 +19,8 @@
 --             WORST SQI+  TOP=31            worst SQI+ of the column's 0.1 s (T1S), or
 --             FRAME STARTS/S                frame starts on the scale of the first graph (CAN)
 --   bus view  BUS AT THE LAST TRIGGER       waveform, decoder states and data bytes around
---                                           the last TRIG0 hit (vga_scope)
+--                                           the last TRIG0 hit, and (sc_fade) how often the
+--                                           line was where over all of them (vga_scope)
 --
 -- The text is a grid of 6 x 8 font-pixel cells, scaled by the mode's font
 -- scale. The graphs share what is left of the screen equally; each starts
@@ -55,6 +56,7 @@ entity vga_status is
         MODE      : natural  := 2;              -- video mode, see vga_pkg
         CLK_HZ    : positive := 100_000_000;    -- clk frequency, for the bus load percentage
         DEF_SPEED : natural  := 0;              -- scroll speed at power-up: index into N = 1, 2, 3, 6, 12, 30, 60
+        SC_RING_AW : positive := 12;            -- bus view: its recording is 2**SC_RING_AW columns (see vga_scope)
         FAST_TICK_LINES : natural := 0          -- simulation only: a column every so many lines instead
     );
     port (
@@ -88,6 +90,8 @@ entity vga_status is
         sc_tick     : in  std_logic := '0';
         sc_tick_red : in  std_logic := '0';
         sc_trig     : in  std_logic := '0';
+        sc_fade     : in  std_logic_vector(2 downto 0) := "000";   -- 0: the last trigger only; 1..7: all of them, fading
+        sc_clear    : in  std_logic := '0';                        -- pulse: start the picture of all of them again
         -- something else may take over the whole picture (the game in vga_rally)
         px_x        : out unsigned(11 downto 0);          -- the pixel being worked on ...
         px_y        : out unsigned(11 downto 0);
@@ -255,6 +259,46 @@ architecture rtl of vga_status is
     end function;
     constant SPD_LABELS : t_spd_labels := make_spd_labels;
 
+    -- the bus view's fade setting as text, left-aligned in seven characters: how long one hit stays
+    constant FADE_FRAMES : t_nat_arr(0 to 7) := (0, 1, 4, 16, 64, 256, 1024, 0);
+    type t_label7 is array (0 to 6) of t_char;
+    type t_fade_labels is array (0 to 7) of t_label7;
+    function make_fade_labels return t_fade_labels is
+        variable r : t_fade_labels := (others => (others => ch(' ')));
+        procedure txt(variable l : inout t_label7; str : in string) is
+        begin
+            for i in str'range loop
+                if i - str'low <= 6 then l(i - str'low) := ch(str(i)); end if;
+            end loop;
+        end procedure;
+        variable ms : natural;
+        variable n  : natural;
+    begin
+        txt(r(0), "OFF");
+        txt(r(1), "1 FRAME");
+        txt(r(7), "NEVER");
+        for i in 2 to 6 loop
+            ms := FADE_FRAMES(i) * 1000 / FPS;
+            n  := 0;
+            if ms < 95 then                              -- 0.07 S
+                r(i)(0) := 0; r(i)(1) := ch('.'); r(i)(2) := ((ms + 5) / 100) mod 10; r(i)(3) := ((ms + 5) / 10) mod 10;
+                n := 4;
+            elsif ms < 950 then                          -- 0.3 S
+                r(i)(0) := 0; r(i)(1) := ch('.'); r(i)(2) := ((ms + 50) / 100) mod 10;
+                n := 3;
+            elsif ms < 9500 then                         -- 4 S
+                r(i)(0) := ((ms + 500) / 1000) mod 10;
+                n := 1;
+            else                                         -- 17 S
+                r(i)(0) := ((ms + 500) / 10000) mod 10; r(i)(1) := ((ms + 500) / 1000) mod 10;
+                n := 2;
+            end if;
+            r(i)(n + 1) := ch('S');
+        end loop;
+        return r;
+    end function;
+    constant FADE_LABELS : t_fade_labels := make_fade_labels;
+
     -- scale labels: events per second, left-aligned in seven characters
     type t_label is array (0 to 6) of t_char;
     type t_labels is array (0 to 15) of t_label;
@@ -286,7 +330,8 @@ architecture rtl of vga_status is
     constant K_STATIC : natural := 0;
     constant K_DIGIT  : natural := 1;    -- digit [15:13] of live value [12:8], leading zeros blank
     constant K_ALT    : natural := 2;    -- character, or the one in [13:8] (grey) when PLCA is not in sync
-    constant K_SCALE  : natural := 3;    -- character [15:13] of a label: [9:8] = 0, 1 the scale of that graph, 2 the mark spacing
+    constant K_SCALE  : natural := 3;    -- character [15:13] of a label: [9:8] = 0, 1 the scale of that graph, 2 the mark spacing,
+                                         -- 3 the bus view's fade setting
     constant SRC_ID   : natural := 14;   -- live values 0..13 are the rates
     constant SRC_SQIL : natural := 15;
     constant SRC_SQIM : natural := 16;
@@ -401,6 +446,10 @@ architecture rtl of vga_status is
             row := TOP_ROWS + 4;
             put(r, b, row, 0, "BUS AT THE LAST TRIGGER", C_WHITE);
             put(r, b, row, 25, integer'image(SC_COL_CLKS * (1_000_000_000 / CLK_HZ)) & " NS PER PIXEL", C_GREY);
+            put(r, b, row, 41, "FADE", C_GREY);
+            for i in 0 to 6 loop
+                r(b + row * 128 + 46 + i) := cell(0, K_SCALE, 3, i, C_WHITE, NO_ENT);
+            end loop;
         end loop;
         return r;
     end function;
@@ -435,6 +484,7 @@ architecture rtl of vga_status is
     signal h_g3     : unsigned(15 downto 0) := (others => '0');   -- fourth graph: SQI+ + 1 (T1S), frame starts (CAN)
     signal h_sw     : std_logic_vector(15 downto 0) := (others => '0');
     signal h_plca, h_can : std_logic := '0';
+    signal h_fade   : natural range 0 to 7 := 0;
     signal h_sqil, h_sqim : std_logic_vector(7 downto 0) := (others => '0');   -- two BCD digits
 
     function bcd2(v : unsigned(4 downto 0)) return std_logic_vector is
@@ -456,6 +506,7 @@ architecture rtl of vga_status is
     signal hold0, hold1 : std_logic := '0';
     attribute ASYNC_REG of hold0, hold1 : signal is "TRUE";
     signal s_speed  : natural range 0 to 7 := DEF_SPEED;
+    signal s_fade   : natural range 0 to 7 := 0;
     signal clr_run  : std_logic := '0';
     signal clr_addr : unsigned(AW - 1 downto 0) := (others => '0');
     signal waddr    : unsigned(AW - 1 downto 0);
@@ -578,6 +629,7 @@ begin
                 h_sw     <= sw;
                 h_plca   <= plca_synced;
                 h_can    <= mode_can;
+                h_fade   <= to_integer(unsigned(sc_fade));
                 h_sqil   <= bcd2(sqi_last);
                 h_sqim   <= bcd2(sqi_min);
                 h_speed  <= speed;                    -- the speed of the column that starts now
@@ -643,6 +695,7 @@ begin
                 s_sw    <= h_sw;
                 s_plca  <= h_plca;
                 s_can   <= h_can;
+                s_fade  <= h_fade;
                 s_speed <= h_speed;
                 wdata(15 downto 0)  <= std_logic_vector(h_frames);
                 wdata(31 downto 16) <= std_logic_vector(h_errs);
@@ -874,7 +927,9 @@ begin
                     end if;
                 when K_SCALE =>
                     if w_2(8) = '0' then sc := sc0; else sc := sc1; end if;
-                    if w_2(9) = '1' then
+                    if w_2(9 downto 8) = "11" then
+                        if dig <= 6 then c := FADE_LABELS(s_fade)(dig); else c := ch(' '); end if;
+                    elsif w_2(9) = '1' then
                         if dig <= 5 then c := SPD_LABELS(s_speed)(dig); else c := ch(' '); end if;
                     elsif dig <= 6 then
                         c := LABELS(sc)(dig);
@@ -938,11 +993,11 @@ begin
     px_frame <= frame_start;
     eol_s <= '1' when hc = H_TOT - 1 else '0';
     u_scope : entity work.vga_scope
-        generic map (H_ACT => H_ACT, SCALE => S, COL_CLKS => SC_COL_CLKS)
+        generic map (H_ACT => H_ACT, SCALE => S, COL_CLKS => SC_COL_CLKS, RING_AW => SC_RING_AW)
         port map (
             clk => clk, rx_i => sc_rx, rxn_i => sc_rxn, mode_can => mode_can,
             state => sc_state, in_data => sc_in, val => sc_val, nd => sc_nd, val_stb => sc_stb,
-            tick => sc_tick, tick_red => sc_tick_red, trig => sc_trig,
+            tick => sc_tick, tick_red => sc_tick_red, trig => sc_trig, fade => sc_fade, clear => sc_clear,
             pclk => pclk, frame_start => frame_start, eol => eol_s, hc => hc_u,
             line_on => ln_sc, ly => ln_sly, rgb => sc_rgb, on_o => sc_on, lab => sc_lab);
 

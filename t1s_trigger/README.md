@@ -161,15 +161,48 @@ in the middle of the screen.
 
 One pixel is 30 ns. That is the coarsest step at which a byte of either bus
 (1 µs on CAN FD at 8 Mbit/s, 0.8 µs on T1S) is still wide enough for two hex
-digits, and one bit at 1 Mbit/s for a state name; on 1920 pixels it shows
-28.8 µs either side of the trigger. At that scale single T1S line cells
-(40 ns) merge into a band; the states and bytes are what to read there. The
-bus is recorded all the time and every trigger becomes the middle of the
-view, so what is on screen is the last trigger before the picture was drawn
-(the last one whose 28.8 µs afterwards were complete by then); without
-triggers it keeps the last one.
-The states lag the wire by the decoder's own delay (on CAN a bit is known at
-its sample point). `rtl/vga_scope.vhd`.
+digits, and one bit at 1 Mbit/s for a state name (33 pixels). The 1920 pixels
+of a line are 57.6 µs: 28.8 µs either side of the trigger. At that scale
+single T1S line cells (40 ns) merge into a band; the states and bytes are
+what to read there. The states lag the wire by the decoder's own delay (on
+CAN a bit is known at its sample point).
+
+The bus is recorded all the time. Every trigger gets its own window out of
+that recording once the 28.8 µs after it are in, also when triggers are
+closer together than a window is wide, and the last one that was complete
+when the picture was drawn is on screen; without triggers it stays. Until the
+first trigger the view is empty: TRIG0 needs a switch up.
+
+**Every trigger at once (`/f` in the terminal).** With `/f 1` to `/f 7` the
+waveform and the ticks show all triggers on top of each other, coloured by
+how often the line was there; it starts out at `/f 3`, and `/f 0` shows the
+last trigger alone:
+
+| Colour | Means |
+|--------|-------|
+| yellow | there at every trigger |
+| green, cyan, blue | one step along for every halving: a half, a quarter ... of the triggers; the dimmest blue is one in 16,000 or less |
+| white | the last trigger, drawn over the rest. The state band and the bytes are always the last trigger's |
+
+| `/f` | A single trigger's trace is gone after | |
+|------|------|--|
+| 0 | | the last trigger only |
+| 1 | one frame | everything that happened in the last 1/60 s |
+| 2, 3, 4, 5, 6 | 4, 16, 64, 256, 1024 frames (0.07, 0.3, 1, 4, 17 s at 60 Hz) | a trace fades a colour step at a time; what keeps happening stays. 3 is the power-up setting |
+| 7 | never | counts until `/f 7` is typed again |
+
+The setting is shown after `FADE` in the view's title. Any `/f` with a number
+starts the picture afresh. The colours are relative to the number of
+triggers, so they mean the same at 10 triggers a second and at 10,000.
+
+Reading a window back takes 19 µs, so over time about 50,000 triggers a
+second get through. In a burst the reading falls behind; it may do so by
+65 µs before the recording has gone round and a window is lost (and 32
+triggers can wait). A trigger that is lost is not shown, and the trigger line
+turns red for half a second. The recording is 4096 pixels long; `SC_RING_AW=13
+./go.sh` builds it with 8192 (65 µs becomes 188 µs) for about six more
+block RAMs, `G_SC_RING_AW` on `top`. `rtl/vga_scope.vhd`; its test is
+`sim/tb_scope.vhd`.
 
 **Scroll speed.** BTNR makes the graphs scroll faster, BTNL slower. Scrolling
 is locked to the video frames: a new column every 1, 2, 3, 6, 12, 30 or 60
@@ -260,6 +293,8 @@ port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
 | `/t 0.1` | mode torque, `torque_desired` 0.1 Nm |
 | `/g` | graph: scrolling plots of joint position, current, velocity and torque over the upper part of the screen; again to stop |
 | `/g 20` | the same at 20 samples a second (1, 2, 5, 10 ... 1000; it starts at 100) |
+| `/f 4` | the status screen's bus view shows every trigger, fading: 0 the last one only, 1 to 6 faster to slower (3 at power-up), 7 never (see "VGA status screen") |
+| `/f` | the list of those settings |
 | `/a` | acknowledge other nodes' frames, on / off (off at power-up) |
 | `/k` | keyboard layout: Dvorak (the default) or QWERTY. The serial port is not affected |
 | `/b` | bus counts in hex: frame starts, good frames, errors, frames without acknowledge, acknowledges given, why the last send failed; then the last eight keyboard scan codes and the last eight keys taken |
@@ -534,7 +569,12 @@ follows one VGA frame pixel by pixel (sync timing, text colours, each graph
 drawn) and writes it to `sim/vga_frame.ppm`, with made-up bus traffic for the bus view; `-gMODE=n` and `-gCAN=true`
 render the other modes and the CAN screen, `-gREAL_FRAMES=n` checks the
 once-per-frame column timing (the other runs take a column per line to fill
-the graphs quickly). All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
+the graphs quickly), `-gFADE=n` sets the bus view's fade. `sim/tb_scope.vhd` is the
+bus view's capture side on its own: every trigger read back, also with
+overlapping windows, the colour steps of a pulse that is always there and of
+one that comes with every sixteenth trigger, fading, and triggers faster than
+can be read back (some dropped, the red trigger line, nothing else wrong).
+All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
 
 `sim/tb_canfd.vhd` (run with `sim/run_canfd.sh`, also in `ci/check.sh`) puts
 two CTU CAN FD controllers from `third_party/CTU-CAN-FD` on a simulated bus,

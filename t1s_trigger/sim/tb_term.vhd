@@ -435,6 +435,23 @@ begin
         end if;
         mark := out_n;
 
+        -- ---- bus view fade -----------------------------------------------------------------
+        typ("/f 4" & CR);
+        expect("fade set", "bus view fade set");
+        if << signal dut_top.sc_fade : std_logic_vector(2 downto 0) >> /= "100" then
+            report "/f 4 did not set the fade" severity error; errors := errors + 1;
+        end if;
+        typ("/f 8" & CR);
+        expect("fade out of range", "number out of range");
+        typ("/f" & CR);
+        expect("fade list", "/f 7  all triggers, never fading");
+        if << signal dut_top.sc_fade : std_logic_vector(2 downto 0) >> /= "100" then
+            report "a refused /f changed the fade" severity error; errors := errors + 1;
+        end if;
+        typ("/f 0" & CR);
+        expect("fade off", "bus view fade set");
+        mark := out_n;
+
         -- ---- enumerate ------------------------------------------------------------------
         typ("/e" & CR);
         frame("enumerate", 16#7FF#, 0);
