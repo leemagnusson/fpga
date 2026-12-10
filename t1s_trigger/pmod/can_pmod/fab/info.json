@@ -1,0 +1,43 @@
+{
+ "board": "can_pmod",
+ "size_mm": [
+  18.1,
+  35.6
+ ],
+ "copper_layers": 2,
+ "gerber_files": [
+  "can_pmod-B_Cu.gbl",
+  "can_pmod-B_Mask.gbs",
+  "can_pmod-B_Paste.gbp",
+  "can_pmod-B_Silkscreen.gbo",
+  "can_pmod-Edge_Cuts.gm1",
+  "can_pmod-F_Cu.gtl",
+  "can_pmod-F_Mask.gts",
+  "can_pmod-F_Paste.gtp",
+  "can_pmod-F_Silkscreen.gto",
+  "can_pmod-NPTH.drl",
+  "can_pmod-PTH.drl"
+ ],
+ "bom_lines": 12,
+ "parts_fitted": 12,
+ "top": 14,
+ "bottom": 0,
+ "skipped": [],
+ "track_widths_mm": [
+  0.25,
+  0.3,
+  0.4
+ ],
+ "vias_pad_drill_count": [
+  [
+   0.6,
+   0.3,
+   3
+  ]
+ ],
+ "min_clearance_mm": 0.2,
+ "accessories": [
+  "SH1 on JP1",
+  "SH2 on JP2"
+ ]
+}

@@ -1,7 +1,9 @@
 -- Basys 3 top level: 10BASE-T1S / CAN FD line monitor with switch-selected
 -- trigger outputs. The same tap Pmod works on either bus; proto_detect tells
 -- them apart and the events of the bus in use drive the triggers, LEDs,
--- counters and the OLED. See README.md for the switch, LED and Pmod assignments.
+-- counters and the OLED. A CAN Pmod with a real transceiver on JC takes over
+-- as the bus in use while good frames arrive on it (can_src).
+-- See README.md for the switch, LED and Pmod assignments.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -22,6 +24,8 @@ entity top is
         G_RX_CATCH       : natural range 0 to 1 := 0;
         G_RX_HOLD        : natural range 0 to 7 := 5;
         G_RX_WIN         : natural range 0 to 2 := 0;
+        G_PMOD_HOLD      : positive := 300_000_000;  -- the CAN Pmod counts as running this many clocks after its last
+                                                     -- good frame (can_src; shrunk by the simulation)
         G_SC_RING_AW     : positive := 12;        -- bus view: its recording is 2**this columns; more lets triggers come
                                                   -- closer together for longer before one is dropped (vga_scope)
         TERM_CLK_HZ      : positive := 100_000_000;  -- the terminal's idea of a second (shrunk by the simulation)
@@ -44,6 +48,11 @@ entity top is
         ja8_de      : out std_logic;   -- RS-485 driver enable: high while the terminal drives a dominant CAN bit
         ja9_txd     : out std_logic;   -- RS-485 driver data: which way dominant is on this bus
         ja10_rxn    : in  std_logic;   -- receiver U2 output (low: line positive)
+        -- Pmod JC, the four pins at its 3.3 V end (the CAN Pmod, pmod/can_pmod)
+        jc3_stb     : out std_logic;         -- transceiver standby: held low, normal mode
+        jc4_txd     : out std_logic;         -- low drives the bus dominant (through the board's TX jumper)
+        jc9_led     : out std_logic;         -- the board's LED: lit while it is the bus in use
+        jc10_rxd    : in  std_logic := '1';  -- bus level from the transceiver, low = dominant
         -- Pmod JB (Digilent Pmod OLEDrgb)
         jb1_cs      : out std_logic;
         jb2_mosi    : out std_logic;
@@ -82,6 +91,17 @@ architecture rtl of top is
 
     -- protocol autodetect and the CAN FD decoder
     signal mode_can, can_rxd : std_logic;
+    -- the CAN Pmod on JC and the second decoder, which watches the interface not in use
+    signal det_can, det_rxd : std_logic;              -- what proto_detect makes of the tap
+    signal use_pmod, src_restart : std_logic;
+    signal w_rxd, w_ack_dom : std_logic;
+    signal c_ack_q, w_ack_q : std_logic := '0';
+    signal main_good, watch_good, t1s_good : std_logic;
+    signal c_en, w_en : std_logic;
+    signal tx_dom    : std_logic;
+    signal pm_txd    : std_logic := '1';
+    signal pm_led    : std_logic := '0';
+    signal v_rx, v_rxn : std_logic;                   -- the line as the bus view draws it
     signal c_sof, c_arb, c_fdf, c_brs, c_esi, c_ack, c_nak, c_ok, c_ovl,
            c_crc, c_stuff, c_form : std_logic;
     signal c_busy, c_fast, c_ide : std_logic;
@@ -228,11 +248,44 @@ begin
 
     -- ---- which bus is it, and the CAN FD decoder ---------------------------
     u_det : entity work.proto_detect
-        port map (clk => clk, rx_i => rx_p, rxn_i => rxn_p, mode_can => mode_can, can_rxd => can_rxd, can_pos => can_pos);
+        port map (clk => clk, rx_i => rx_p, rxn_i => rxn_p, mode_can => det_can, can_rxd => det_rxd, can_pos => can_pos);
+
+    -- ---- tap or CAN Pmod -------------------------------------------------------
+    -- The decoder below reads the interface in use and a second one watches the other
+    -- for frames with a good CRC. can_src picks: the CAN Pmod whenever it is running.
+    u_src : entity work.can_src
+        generic map (HOLD_CLKS => G_PMOD_HOLD)
+        port map (clk => clk, main_good => main_good, watch_good => watch_good, t1s_good => t1s_good,
+                  use_pmod => use_pmod, restart => src_restart);
+
+    mode_can <= det_can or use_pmod;
+    can_rxd  <= jc10_rxd when use_pmod = '1' else det_rxd;
+    w_rxd    <= det_rxd  when use_pmod = '1' else jc10_rxd;
+    c_en     <= mode_can and not src_restart;
+    w_en     <= not src_restart;
+
+    -- a decoder raises ack_dom in the ACK slot of a frame whose CRC it found good,
+    -- acknowledged or not: that is a good frame here
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            c_ack_q <= c_ack_dom;
+            w_ack_q <= w_ack_dom;
+        end if;
+    end process;
+    main_good  <= c_ack_dom and not c_ack_q;
+    watch_good <= w_ack_dom and not w_ack_q;
+    t1s_good   <= ev_beacon or ev_esd_ok;
+
+    u_watch : entity work.canfd_rx
+        port map (
+            clk => clk, en => w_en, rxd => w_rxd, ack_dom => w_ack_dom,
+            cfg_nsp => unsigned(rx_nsp), cfg_filt => unsigned(rx_filt), cfg_catch => rx_catch,
+            cfg_hold => unsigned(rx_hold), cfg_win => unsigned(rx_win));
 
     u_can : entity work.canfd_rx
         port map (
-            clk => clk, en => mode_can, rxd => can_rxd,
+            clk => clk, en => c_en, rxd => can_rxd,
             ev_sof => c_sof, ev_arb => c_arb, ev_fdf => c_fdf, ev_brs => c_brs, ev_esi => c_esi,
             ev_ack => c_ack, ev_nak => c_nak, ev_ok => c_ok, ev_ovl => c_ovl,
             ev_crc_err => c_crc, ev_stuff_err => c_stuff, ev_form_err => c_form,
@@ -319,13 +372,21 @@ begin
     -- released) for a recessive one. Its data pin sets which way it drives, to match the
     -- way dominant looks on this bus. Dominant bits come from the terminal's frames and,
     -- if switched on there, the acknowledge of other nodes' frames.
+    -- With the CAN Pmod in use they go to its transceiver instead (low: dominant) and
+    -- the tap's driver stays off.
+    tx_dom <= ktx_dom or (c_ack_dom and term_ack and not ktx_active);
     process (clk)
     begin
         if rising_edge(clk) then
-            ja8_de  <= mode_can and (ktx_dom or (c_ack_dom and term_ack and not ktx_active));
+            ja8_de  <= mode_can and not use_pmod and tx_dom;
             ja9_txd <= can_pos;
+            pm_txd  <= not (use_pmod and tx_dom);
+            pm_led  <= use_pmod;
         end if;
     end process;
+    jc3_stb <= '0';
+    jc4_txd <= pm_txd;
+    jc9_led <= pm_led;
 
     -- ---- LEDs ----------------------------------------------------------------
     g_led : for i in 0 to 9 generate
@@ -482,6 +543,9 @@ begin
     sc_tick_red <= c_bit_stuff when mode_can = '1' else '0';
     sc_in_fld   <= c_fld and mode_can;          -- CAN identifier and CRC, shown like the bytes
     sc_fld_stb  <= c_fld_stb and mode_can;
+    -- its line trace: the tap's two receivers, or the CAN Pmod's RXD drawn as "line positive"
+    v_rx  <= '1'      when use_pmod = '1' else rx_p;
+    v_rxn <= jc10_rxd when use_pmod = '1' else rxn_p;
 
     u_vclk : entity work.vga_clk
         generic map (G_SIM => G_SIM, MODE => G_VMODE)
@@ -493,7 +557,7 @@ begin
                   rates => rates, sqi_last => sqi_last, sqi_min => sqi_min_1s, sqi => sqi, sqi_valid => sqi_valid,
                   ev_good => cond(4), ev_start => cond(0), ev_err => any_err, activity => activity,
                   faster => btn_press(0), slower => btn_press(1), hold => '0',     -- BTNR, BTNL
-                  sc_rx => rx_p, sc_rxn => rxn_p, sc_state => sc_state, sc_in_data => sc_in_data,
+                  sc_rx => v_rx, sc_rxn => v_rxn, sc_state => sc_state, sc_in_data => sc_in_data,
                   sc_byte => sc_byte, sc_byte_stb => sc_byte_stb, sc_tick => sc_tick, sc_tick_red => sc_tick_red,
                   sc_in_fld => sc_in_fld, sc_fld_val => c_fld_val, sc_fld_nd => c_fld_nd, sc_fld_stb => sc_fld_stb,
                   sc_trig => trig_hit, sc_fade => sc_fade, sc_clear => sc_clear,
@@ -520,7 +584,7 @@ begin
                   scr_we => t_we, scr_addr => t_addr, scr_data => t_data,
                   top_row => t_top, cur_row => t_crow, cur_col => t_ccol, on_o => term_on,
                   out_ch => t_ch, out_stb => t_ch_stb,
-                  mode_can => mode_can, rx_byte => c_byte, rx_byte_stb => c_byte_stb, rx_sof => c_sof, rx_ok => c_ok,
+                  mode_can => mode_can, use_pmod => use_pmod, rx_byte => c_byte, rx_byte_stb => c_byte_stb, rx_sof => c_sof, rx_ok => c_ok,
                   rx_id => c_id(28 downto 18), rx_ide => c_ide,
                   tx_go => ktx_go, tx_id => ktx_id, tx_dlc => ktx_dlc, tx_addr => ktx_addr, tx_data => ktx_data,
                   tx_done => ktx_done, tx_ok => ktx_ok, ack_en => term_ack, dvorak => kb_dvorak,

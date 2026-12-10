@@ -24,7 +24,7 @@ files=$(sed -n 's/^ *- file: *//p' "$can_src/slf_rtl.yml" | sed "s#^#$can_src/#"
 ghdl -a $flags --work=ctu_can_fd_rtl $files
 ghdl -a $flags --work=unisim ../ci/unisim_stub.vhd
 rtl="rtl/t1s_pkg.vhd rtl/oversample_in.vhd rtl/edge_time.vhd rtl/sqi_calc.vhd rtl/clk_gen.vhd rtl/t1s_sqi.vhd rtl/dme_rx.vhd rtl/t1s_pcs_rx.vhd rtl/plca_track.vhd rtl/pulse_stretch.vhd \
-     rtl/seg7.vhd rtl/t1s_monitor.vhd rtl/proto_detect.vhd rtl/canfd_rx.vhd rtl/can_meter.vhd rtl/tap_snap.vhd rtl/oled_font_pkg.vhd rtl/bcd_rate.vhd rtl/trig_screen.vhd \
+     rtl/seg7.vhd rtl/t1s_monitor.vhd rtl/proto_detect.vhd rtl/canfd_rx.vhd rtl/can_src.vhd rtl/can_meter.vhd rtl/tap_snap.vhd rtl/oled_font_pkg.vhd rtl/bcd_rate.vhd rtl/trig_screen.vhd \
      rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/vga_pkg.vhd rtl/vga_clk.vhd rtl/vga_scope.vhd rtl/vga_status.vhd rtl/vga_rally.vhd rtl/canfd_tx.vhd rtl/ps2_kbd.vhd rtl/uart.vhd rtl/ansi_keys.vhd rtl/term_font_pkg.vhd rtl/term.vhd rtl/vga_term.vhd rtl/vga_plot.vhd rtl/top.vhd"
 # shellcheck disable=SC2086
 ghdl -a $flags $rtl sim/tb_canfd.vhd

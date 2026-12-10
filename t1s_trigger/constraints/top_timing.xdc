@@ -4,8 +4,8 @@ set_input_jitter clk_100m 0.200
 # The line input is asynchronous and goes through a synchroniser; switches
 # and buttons are static or debounced; the outputs are pulses with no
 # reference clock at the receiving instrument.
-set_false_path -from [get_ports {ja1_rx ja10_rxn sw[*] btn*}]
-set_false_path -to   [get_ports {led[*] seg[*] dp an[*] ja2_trig0 ja3_trig1 ja4_trig2 ja7_trig3 ja8_de ja9_txd}]
+set_false_path -from [get_ports {ja1_rx ja10_rxn jc10_rxd sw[*] btn*}]
+set_false_path -to   [get_ports {led[*] seg[*] dp an[*] ja2_trig0 ja3_trig1 ja4_trig2 ja7_trig3 ja8_de ja9_txd jc3_stb jc4_txd jc9_led}]
 # OLED SPI runs at clk/16 with data and clock launched from the same register stage.
 set_false_path -to   [get_ports {jb*}]
 

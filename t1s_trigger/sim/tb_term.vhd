@@ -46,6 +46,13 @@ architecture sim of tb_term is
     signal mon_rxd  : std_logic;
     signal de, txd  : std_logic;
     signal dut_dom  : std_logic;
+    -- the CAN Pmod on JC: a TCAN3414 on the same bus (typical delays from its data sheet)
+    signal pmod_on  : std_logic := '0';       -- plugged in
+    signal tap_off  : std_logic := '0';       -- the tap shows nothing
+    signal tap_rxn  : std_logic;
+    signal pm_txd, pm_rxd, pm_led : std_logic;
+    signal pm_bus   : std_logic := '1';
+    signal n_de, n_ptx : natural := 0;        -- dominant bits driven through the tap, through the CAN Pmod
     signal ser_in   : std_logic := '1';
     signal ser_out  : std_logic;
 
@@ -87,7 +94,20 @@ begin
     -- the bus: the two nodes and the tap's driver (dominant is "positive" here, so the
     -- driver has to be pointed that way to count)
     dut_dom <= '1' when de = '1' and txd = '1' else '0';
-    bus_lvl <= transport (txa and txb and not dut_dom) after 5 ns;
+    process (pm_txd, pmod_on)
+    begin
+        if pmod_on = '0' or pm_txd /= '0' then
+            pm_bus <= transport '1' after 65 ns;
+        else
+            pm_bus <= transport '0' after 46 ns;
+        end if;
+    end process;
+    pm_rxd  <= transport (bus_lvl or not pmod_on) after 55 ns;
+    tap_rxn <= '1' when tap_off = '1' else mon_rxd;
+    process (de)     begin if rising_edge(de)      then n_de  <= n_de + 1;  end if; end process;
+    process (pm_txd) begin if falling_edge(pm_txd) then n_ptx <= n_ptx + 1; end if; end process;
+
+    bus_lvl <= transport (txa and txb and not dut_dom and pm_bus) after 5 ns;
     rxa <= transport bus_lvl after 5 ns;
     rxb <= transport bus_lvl after 8 ns;
     process (bus_lvl)
@@ -113,14 +133,15 @@ begin
             idle => open, ack_dom => open);
 
     dut_top : entity work.top
-        generic map (G_SIM => true, G_VMODE => 0, TERM_CLK_HZ => 1_000_000, UART_BAUD => BAUD)
+        generic map (G_SIM => true, G_VMODE => 0, TERM_CLK_HZ => 1_000_000, UART_BAUD => BAUD, G_PMOD_HOLD => 50_000)
         port map (
             clk => clk, sw => (others => '0'), led => open,
             btnC => '0', btnU => '0', btnD => '0', btnL => '0', btnR => '0',
             seg => open, dp => open, an => open,
             ja1_rx => '1', ja2_trig0 => open, ja3_trig1 => open,
             ja4_trig2 => open, ja7_trig3 => open, ja8_de => de, ja9_txd => txd,
-            ja10_rxn => mon_rxd,
+            ja10_rxn => tap_rxn,
+            jc3_stb => open, jc4_txd => pm_txd, jc9_led => pm_led, jc10_rxd => pm_rxd,
             uart_rxd => ser_in, uart_txd => ser_out);
 
     -- frames as the decoder saw them
@@ -161,6 +182,7 @@ begin
         variable ok0    : natural;
         variable mh     : std_logic_vector(407 downto 0);
         variable nrec, ndom, nat : natural;
+        variable de0, ptx0 : natural;
 
         procedure wr(node : character; adr : natural; d : std_logic_vector(31 downto 0)) is
         begin
@@ -552,6 +574,73 @@ begin
         frame("text to a lone node", 16#203#, 3);
         typ("/a" & CR);
         expect("acknowledge off", "acknowledge off");
+
+        -- ---- the CAN Pmod on JC -----------------------------------------------------------
+        -- A transceiver on the same bus. After one good frame on it the terminal uses it both
+        -- ways: it reads the Pmod (the tap is then made to show nothing) and its frames and
+        -- acknowledges leave through the Pmod, with the tap's driver off.
+        setup('B', MODE_ON);
+        wait for 300 us;
+        if pm_led /= '0' or n_ptx /= 0 then
+            report "the CAN Pmod's pins moved before it was plugged in" severity error; errors := errors + 1;
+        end if;
+        pmod_on <= '1';
+        ok0 := n_ok;
+        send(16#283#, 8, txt("first") & x"00");
+        frame("frame with the CAN Pmod plugged in", 16#283#, 8);
+        wait for 100 us;
+        if << signal dut_top.use_pmod : std_logic >> /= '1' or pm_led /= '1' then
+            report "the CAN Pmod was not taken into use" severity error; errors := errors + 1;
+        else
+            report "CAN Pmod in use: ok";
+        end if;
+        tap_off <= '1';
+        mark := out_n;
+        de0 := n_de; ptx0 := n_ptx;
+        send(16#283#, 8, txt("viapm") & x"00");
+        frame("frame read through the CAN Pmod", 16#283#, 8);
+        expect("text in through the CAN Pmod", "viapm");
+        typ("pm" & CR);
+        frame("text out through the CAN Pmod", 16#203#, 3);
+        expect("prompt on the CAN Pmod", "canp 3> ");
+        -- the terminal's acknowledge goes the same way
+        setup('B', MODE_OFF);
+        typ("/a" & CR);
+        expect("acknowledge on", "acknowledge on");
+        ok0 := n_ok;
+        send(16#283#, 8, txt("ackpm") & x"00");
+        frame("acknowledged through the CAN Pmod", 16#283#, 8);
+        typ("/a" & CR);
+        expect("acknowledge off", "acknowledge off");
+        if n_de /= de0 then
+            report "the tap's driver was used with the CAN Pmod in use" severity error; errors := errors + 1;
+        elsif n_ptx = ptx0 then
+            report "nothing was driven through the CAN Pmod" severity error; errors := errors + 1;
+        else
+            report "transmit through the CAN Pmod only: ok";
+        end if;
+        -- unplugged: it stays the bus in use until the tap shows a live bus again (here: at once,
+        -- the hold time has long passed), and the terminal is back on the tap
+        pmod_on <= '0';
+        tap_off <= '0';
+        setup('B', MODE_ON);
+        wait for 700 us;
+        ok0 := n_ok;
+        de0 := n_de;
+        send(16#283#, 8, txt("tap") & x"00");
+        frame("frame on the tap, CAN Pmod unplugged", 16#283#, 8);
+        wait for 100 us;
+        if << signal dut_top.use_pmod : std_logic >> /= '0' or pm_led /= '0' then
+            report "the CAN Pmod is still in use after the tap came back" severity error; errors := errors + 1;
+        end if;
+        mark := out_n;
+        typ("tp" & CR);
+        frame("text out through the tap again", 16#203#, 3);
+        expect("prompt on the tap", "can 3> ");
+        if n_de = de0 then
+            report "the tap's driver was not used after the CAN Pmod left" severity error; errors := errors + 1;
+        end if;
+        setup('B', MODE_OFF);
 
         -- ---- nobody there --------------------------------------------------------------
         setup('A', MODE_OFF);

@@ -1,0 +1,30 @@
+[
+ {
+  "signal": "STB",
+  "pmod_pin": 3,
+  "connector_pin": "JC3",
+  "fpga_pin": "N17",
+  "fpga_direction": "out"
+ },
+ {
+  "signal": "TXD",
+  "pmod_pin": 4,
+  "connector_pin": "JC4",
+  "fpga_pin": "P18",
+  "fpga_direction": "out"
+ },
+ {
+  "signal": "LED",
+  "pmod_pin": 9,
+  "connector_pin": "JC9",
+  "fpga_pin": "P17",
+  "fpga_direction": "out"
+ },
+ {
+  "signal": "RXD",
+  "pmod_pin": 10,
+  "connector_pin": "JC10",
+  "fpga_pin": "R18",
+  "fpga_direction": "in"
+ }
+]

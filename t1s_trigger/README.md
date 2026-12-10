@@ -33,6 +33,10 @@ and OLED over; see [CAN and CAN FD](#can-and-can-fd).
   termination shunt (JP1) off unless the Pmod is the physical end of the bus.
 - Trigger outputs are 3.3 V logic pulses on the Pmod's SMA (TRIG0) and pin
   header (TRIG0..3).
+- Optional: the CAN Pmod in [`pmod/can_pmod/`](pmod/can_pmod/README.md) on
+  connector **JC** (the four pins at its 3.3 V end). It has a real CAN FD
+  transceiver. While good frames arrive on it, it is the bus in use and the
+  tap is ignored; see [CAN Pmod on JC](#can-pmod-on-jc).
 - Optional: a Digilent Pmod OLEDrgb on connector **JB** shows every trigger
   with its rate (see below).
 - Optional: a USB keyboard in the board's USB-A socket, for the terminal (see
@@ -282,7 +286,7 @@ port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
 | Enter on an empty line | the last line of text again |
 | Up, Down | the last eight lines again |
 | Left, Right, Home, End, Backspace, Delete | edit the line |
-| `/n 5` | select node 5 (0 to 127). The prompt shows the bus and the node: `can 5> ` |
+| `/n 5` | select node 5 (0 to 127). The prompt shows the bus and the node: `can 5> `, or `canp 5> ` with the CAN Pmod in use |
 | `/e` | enumerate: every node that answers is listed |
 | `/s` | ask for one `MotorStatus` and print it |
 | `/w` | watch: `MotorStatus` five times a second on one line, until a key |
@@ -356,6 +360,10 @@ says `not sent`. It only sends once the bus has been recognised as CAN, so a
 silent bus has to carry one frame from somebody first. No error frames are
 sent.
 
+With the CAN Pmod in use the same frames go to its transceiver (JC4 low
+for a dominant bit) and the tap's driver stays off. The Pmod's TX jumper has
+to be on for them to reach the bus.
+
 **Acknowledge.** With `/a` on, the decoder drives the ACK slot of every frame
 whose CRC it found good. That is what a lone motor needs to stop repeating
 its frames when no other node is on the bus; with it off the monitor stays
@@ -395,6 +403,33 @@ default is T1S. The first CAN frame after a change is spent on detection (the
 decoder then waits for 11 recessive bits, as a CAN node does when it joins).
 In CAN mode LED10 blinks once every two seconds and the OLED header shows
 `CAN`.
+
+### CAN Pmod on JC
+
+The board in [`pmod/can_pmod/`](pmod/can_pmod/README.md) puts a CAN FD
+transceiver (TCAN3414) on JC3, JC4, JC9 and JC10. The FPGA looks at one bus
+at a time, and this one wins while it is running (`rtl/can_src.vhd`):
+
+- **Tap in use, good frame on the CAN Pmod:** the CAN Pmod is the bus in use
+  from that frame's ACK slot on. Good means the CRC matched; nobody has to
+  acknowledge it. That first frame is spent on the change.
+- **CAN Pmod in use:** everything reads it: triggers, LEDs, counters, bus
+  view, terminal. The terminal's frames and acknowledges leave through it.
+  The prompt shows `canp` and the Pmod's LED is lit.
+- **Back to the tap:** only when the CAN Pmod has had no good frame for 3 s
+  and then the tap shows a good CAN frame, a T1S beacon or a good T1S frame.
+  A quiet CAN Pmod bus with nothing on the tap stays in use, so the terminal
+  can still send on it.
+
+A second decoder (`u_watch` in `rtl/top.vhd`) makes this possible: it reads
+the interface that is not in use and only reports good frames. Nothing
+plugged into JC reads as an idle bus (the pin has a pull-up), and a bus at
+another bit rate never selects the Pmod.
+
+What does not follow: `/m` and `/x` always measure the tap's receivers, and
+the bus view's line trace is the transceiver's logic output, drawn as
+"positive" for dominant. The status screens still say `CAN`, not which
+interface. Not tried on the real board: the Pmod has not been built yet.
 
 **Decoder** (`rtl/canfd_rx.vhd`). Passive: it never drives the bus and never
 acknowledges (unless the terminal is told to, see "Terminal"). Classic CAN and ISO CAN FD, 11- and 29-bit identifiers, with or
@@ -598,7 +633,7 @@ receivers' floor then goes into `SQI_FLOOR2_X256`.
   (32 bit times of silence each, or one per transmission) to attribute each
   packet to a PLCA node ID.
 - `rtl/proto_detect.vhd`, `rtl/canfd_rx.vhd`: the CAN side, see
-  [CAN and CAN FD](#can-and-can-fd). `rtl/can_meter.vhd`, `rtl/tap_snap.vhd`:
+  [CAN and CAN FD](#can-and-can-fd). `rtl/can_src.vhd`: tap or CAN Pmod. `rtl/can_meter.vhd`, `rtl/tap_snap.vhd`:
   the pulse lengths and the 1 ns recording for the terminal's `/m` and `/x`.
 - `rtl/top.vhd`: switches, LEDs, display, pulse stretching.
 - `rtl/oled_status.vhd`: the OLED subsystem (rate counters, text screen, SSD1331 driver).
@@ -663,7 +698,10 @@ and extended, every data length class, all-zero and all-one data, frames
 whose CRC or data field ends on a stuff bit. It then flips a bit only the
 monitor sees (CRC error), disturbs the bus (error flag), removes the
 acknowledging node (no ACK), swaps CANH/CANL, and switches to T1S activity and
-back to check the autodetect. It needs the submodule
+back to check the autodetect. Last it plugs a model of the CAN Pmod's
+transceiver into JC on the same bus and checks that one good frame selects
+it, that the top level then decodes with the tap dead, that it stays in use
+while quiet, and that the tap takes over again only after the hold time. It needs the submodule
 (`git submodule update --init third_party/CTU-CAN-FD`).
 
 `sim/tb_term.vhd` (`sim/run_term.sh`) is the terminal on the same kind of bus:
@@ -672,7 +710,9 @@ Commands are typed in through the serial port; the test checks the frames the
 terminal sends (identifier, length, data, and that a real controller
 acknowledges them), what it prints for text, long packets, `MotorStatus` and
 enumerate answers, the acknowledge it gives with `/a`, and the message when
-nobody answers, line editing and history, and the graph's requests.
+nobody answers, line editing and history, and the graph's requests. With a
+model of the CAN Pmod on JC it checks frames in, text out and the
+acknowledge through the Pmod, with the tap's driver off, and the way back.
 `sim/tb_vterm.vhd` draws one frame of the text screen into
 `sim/term_frame.ppm` and, with `-gPLOT=true`, one of the graph with made-up
 samples into `sim/plot_frame.ppm`. `sim/tb_ps2.vhd` sends scan codes to the

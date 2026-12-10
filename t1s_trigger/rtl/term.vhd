@@ -105,6 +105,7 @@ entity term is
         out_stb  : out std_logic := '0';
         -- bus, receive side (canfd_rx)
         mode_can : in  std_logic;
+        use_pmod : in  std_logic := '0';                 -- the bus is on the CAN Pmod (JC), not the tap
         rx_byte  : in  std_logic_vector(7 downto 0);
         rx_byte_stb : in std_logic;
         rx_sof   : in  std_logic;
@@ -226,12 +227,13 @@ architecture rtl of term is
     constant T_MDOM   : string := LF & "dom" & NUL;
     constant T_XARM   : string := "waiting for that frame; /x prints" & LF & NUL;
     constant T_XNONE  : string := "nothing recorded" & LF & NUL;
+    constant T_CANP   : string := "canp " & NUL;
 
     constant ROM_TXT : string := T_BANNER & T_HELP & T_CAN & T_T1S & T_PROMPT & T_NODE & T_NOSEND & T_WHAT & T_RANGE
                                  & T_ACKON & T_ACKOFF & T_SENT & T_OVF & T_NAN
                                  & T_L0 & T_L1 & T_L2 & T_L3 & T_L4 & T_L5 & T_L6 & T_PAD & T_WAITK & T_DVORAK & T_QWERTY
                                  & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI & T_FADE & T_FADEOK
-                                 & T_RX1 & T_RX2 & T_RX3 & T_RX4 & T_RX5 & T_MHEAD & T_MREC & T_MDOM & T_XARM & T_XNONE;
+                                 & T_RX1 & T_RX2 & T_RX3 & T_RX4 & T_RX5 & T_MHEAD & T_MREC & T_MDOM & T_XARM & T_XNONE & T_CANP;
     constant A_BANNER : natural := 0;
     constant A_HELP   : natural := A_BANNER + T_BANNER'length;
     constant A_CAN    : natural := A_HELP + T_HELP'length;
@@ -269,6 +271,7 @@ architecture rtl of term is
     constant A_MDOM   : natural := A_MREC + T_MREC'length;
     constant A_XARM   : natural := A_MDOM + T_MDOM'length;
     constant A_XNONE  : natural := A_XARM + T_XARM'length;
+    constant A_CANP   : natural := A_XNONE + T_XNONE'length;
     constant ROM_N    : natural := ROM_TXT'length;
     type t_rom is array (0 to 4095) of std_logic_vector(7 downto 0);
     function make_rom return t_rom is
@@ -661,10 +664,12 @@ begin
                 when S_BOOT =>
                     say(A_BANNER, S_PROMPT);
 
-                when S_PROMPT =>                    -- "can 3> ", then what was typed so far if it is kept
+                when S_PROMPT =>                    -- "can 3> " ("canp 3> " on the CAN Pmod), then what was typed so far if it is kept
                     if keep = '0' then len <= (others => '0'); cpos <= (others => '0'); end if;
                     if cc /= 0 then
                         putc(LF, S_PROMPT);
+                    elsif use_pmod = '1' then
+                        say(A_CANP, S_PROMPT2);
                     elsif mode_can = '1' then
                         say(A_CAN, S_PROMPT2);
                     else
