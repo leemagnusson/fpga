@@ -28,6 +28,20 @@
 --   /f                  the list of those settings
 --   /b                  bus counts: frame starts, good, errors, no acknowledge, acknowledges given,
 --                       and why the last send failed
+--   /r                  the CAN decoder's timing settings (canfd_rx) and what they are now
+--   /r 1 70             set number 1 to 70:  1  nominal sample point, % of the bit (50 to 85)
+--                       2  edge filter, samples in a row that must agree (1 to 3)
+--                       3  catch recessive pulses shorter than a clock in the data phase (0 or 1)
+--                       4  data phase: ignore a recessive level for this many clocks (10 ns each)
+--                          after a falling edge (0 to 7)
+--                       5  data phase: a recessive level this many clocks after the end of a bit
+--                          still belongs to that bit (0 to 2)
+--   /m                  how long the short pulses at the tap were since the last /m (can_meter):
+--                       the lone recessive bits of the data phase, and dominant glitches
+--   /x 385              record the tap at 1 ns (tap_snap) from the bit-rate switch of the next frame
+--                       with identifier 385 (decimal, 11 bits; 2048: any frame)
+--   /x                  print it: 16 lines of 128 ns, U2 then U1, a hex digit per 4 ns, a 0 bit is
+--                       that receiver asserting
 --   /h                  this list
 --   Esc                 back to the status screen (any key brings the terminal back)
 --   Up / Down           earlier lines again (the last eight)
@@ -66,7 +80,12 @@ entity term is
         CLK_HZ : positive := 100_000_000;
         ROWS   : positive := 22;                -- text rows on screen, at most 32
         COLS   : positive := 80;
-        DEF_FADE : natural range 0 to 7 := 3    -- the bus view's fade setting at power-up (/f)
+        DEF_FADE : natural range 0 to 7 := 3;   -- the bus view's fade setting at power-up (/f)
+        DEF_NSP  : natural range 50 to 85 := 65;    -- /r at power-up: nominal sample point, %
+        DEF_FILT : natural range 1 to 3 := 2;       -- edge filter
+        DEF_CATCH : natural range 0 to 1 := 0;      -- catch short recessive pulses
+        DEF_HOLD : natural range 0 to 7 := 5;       -- no recessive for this many clocks after a falling edge
+        DEF_WIN  : natural range 0 to 2 := 0        -- recessive this many clocks after a bit still counts for it
     );
     port (
         clk      : in  std_logic;
@@ -116,6 +135,21 @@ entity term is
         -- bus view (vga_scope): how it fades, and a pulse to start its picture again
         fade     : out std_logic_vector(2 downto 0);
         fade_clr : out std_logic := '0';
+        -- the CAN decoder's settings (/r), and the pulse meter (/m): m_hist is new a few clocks after
+        -- m_snap toggles
+        rx_nsp   : out std_logic_vector(8 downto 0);     -- nominal sample point, in 200ths of the bit
+        rx_filt  : out std_logic_vector(1 downto 0);
+        rx_catch : out std_logic;
+        rx_hold  : out std_logic_vector(2 downto 0);
+        rx_win   : out std_logic_vector(1 downto 0);
+        m_snap   : out std_logic := '0';
+        m_hist   : in  std_logic_vector(407 downto 0) := (others => '0');
+        -- the 1 ns recording (/x, tap_snap)
+        x_id     : out std_logic_vector(11 downto 0);    -- identifier to wait for; bit 11: any
+        x_arm    : out std_logic := '0';                 -- toggles
+        x_done   : in  std_logic := '0';                 -- (other clock domain)
+        x_addr   : out std_logic_vector(7 downto 0);
+        x_data   : in  std_logic_vector(15 downto 0) := (others => '0');
         keylog   : out std_logic_vector(63 downto 0)     -- the last eight keys taken, newest in the low byte
     );
 end entity term;
@@ -139,6 +173,9 @@ architecture rtl of term is
         "/f 4        bus view: all triggers, fading (0 last only .. 7 never); /f lists" & LF &
         "/b          bus counts: starts, good, errors, no ack, acks given, last send failure;" & LF &
         "            then the last eight keyboard scan codes, and the last eight keys taken" & LF &
+        "/r  /r 1 70 CAN decoder timing: the settings; set number 1 to 70" & LF &
+        "/m          lengths of the short pulses at the tap since the last /m" & LF &
+        "/x 385  /x  record the tap at 1 ns after a rate switch, ID 385 (2048: any); print" & LF &
         "arrows      earlier lines, edit the line" & LF &
         "Esc         status screen" & LF & NUL;
     constant T_CAN    : string := "can " & NUL;
@@ -177,11 +214,24 @@ architecture rtl of term is
         "/f 2..6  all triggers; one is gone after 4, 16, 64, 256, 1024 frames" & LF &
         "/f 7  all triggers, never fading (/f 7 again starts afresh)" & LF & NUL;
     constant T_FADEOK : string := "bus view fade set (Esc: status screen)" & LF & NUL;
+    constant T_RX1    : string := "/r 1 n  nominal sample point, % of the bit (50..85):                  " & NUL;
+    constant T_RX2    : string := "/r 2 n  edge filter, samples that must agree (1..3):                  " & NUL;
+    constant T_RX3    : string := "/r 3 n  catch recessive pulses under 10 ns (0, 1):                    " & NUL;
+    constant T_RX4    : string := "/r 4 n  data phase: no recessive for n x 10 ns after an edge (0..7):  " & NUL;
+    constant T_RX5    : string := "/r 5 n  data phase: recessive n clocks late is the bit before (0..2): " & NUL;
+    constant T_MHEAD  : string :=
+        "pulse lengths at the tap since the last /m (counts in hex, fff: 4095 or more)" & LF &
+        "ns    0   4   8  12  16  20  24  28  32  36  40  44  48  52  56  60 64+" & LF & NUL;
+    constant T_MREC   : string := "rec" & NUL;
+    constant T_MDOM   : string := LF & "dom" & NUL;
+    constant T_XARM   : string := "waiting for that frame; /x prints" & LF & NUL;
+    constant T_XNONE  : string := "nothing recorded" & LF & NUL;
 
     constant ROM_TXT : string := T_BANNER & T_HELP & T_CAN & T_T1S & T_PROMPT & T_NODE & T_NOSEND & T_WHAT & T_RANGE
                                  & T_ACKON & T_ACKOFF & T_SENT & T_OVF & T_NAN
                                  & T_L0 & T_L1 & T_L2 & T_L3 & T_L4 & T_L5 & T_L6 & T_PAD & T_WAITK & T_DVORAK & T_QWERTY
-                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI & T_FADE & T_FADEOK;
+                                 & T_G0 & T_G1 & T_G2 & T_G3 & T_GLO & T_GTO & T_GHI & T_FADE & T_FADEOK
+                                 & T_RX1 & T_RX2 & T_RX3 & T_RX4 & T_RX5 & T_MHEAD & T_MREC & T_MDOM & T_XARM & T_XNONE;
     constant A_BANNER : natural := 0;
     constant A_HELP   : natural := A_BANNER + T_BANNER'length;
     constant A_CAN    : natural := A_HELP + T_HELP'length;
@@ -213,8 +263,14 @@ architecture rtl of term is
     constant A_GHI    : natural := A_GTO + T_GTO'length;
     constant A_FADE   : natural := A_GHI + T_GHI'length;
     constant A_FADEOK : natural := A_FADE + T_FADE'length;
+    constant A_RX1    : natural := A_FADEOK + T_FADEOK'length;      -- (the five are the same length)
+    constant A_MHEAD  : natural := A_RX1 + 5 * T_RX1'length;
+    constant A_MREC   : natural := A_MHEAD + T_MHEAD'length;
+    constant A_MDOM   : natural := A_MREC + T_MREC'length;
+    constant A_XARM   : natural := A_MDOM + T_MDOM'length;
+    constant A_XNONE  : natural := A_XARM + T_XARM'length;
     constant ROM_N    : natural := ROM_TXT'length;
-    type t_rom is array (0 to 2047) of std_logic_vector(7 downto 0);
+    type t_rom is array (0 to 4095) of std_logic_vector(7 downto 0);
     function make_rom return t_rom is
         variable r : t_rom := (others => (others => '0'));
     begin
@@ -282,7 +338,7 @@ architecture rtl of term is
         S_NUM, S_NUM1, S_NUM2, S_NUM3, S_NUMX, S_MUL, S_MUL1, S_MUL2, S_NORM,
         S_FILL, S_FILL2, S_PUTF, S_SEND, S_SENDW, S_FAIL,
         S_MSG, S_TEXT, S_TEXT1, S_TEXT2, S_TEXT3, S_STAT, S_STAT1, S_STAT2, S_ENUM, S_ENUM2,
-        S_MSGE, S_MSGX, S_MSGY, S_BUS, S_BUS2, S_GON, S_LAB, S_LAB1, S_LAB2, S_LAB3, S_LAB4, S_LAB5, S_LAB6, S_LPAD,
+        S_MSGE, S_MSGX, S_MSGY, S_BUS, S_BUS2, S_RXL, S_RXL2, S_RXL3, S_MET, S_MET1, S_MET2, S_MET3, S_XD, S_XD1, S_XD2, S_XD3, S_GON, S_LAB, S_LAB1, S_LAB2, S_LAB3, S_LAB4, S_LAB5, S_LAB6, S_LPAD,
         -- subroutines
         R_STR, R_STR2, R_HEX, R_FLT, R_FLT1, R_FIX, R_FIX1, R_FIX1B, R_FIX2, R_FIX3, R_BCD, R_BCD1, R_DIG,
         C_PUT, C_NL1, C_NL2, C_CLR);
@@ -315,6 +371,27 @@ architecture rtl of term is
     signal pgr      : std_logic := '0';                                  -- the number being read is a plot speed
     signal pfd      : std_logic := '0';                                  -- ... or the bus view's fade setting
     signal fade_r   : std_logic_vector(2 downto 0) := std_logic_vector(to_unsigned(DEF_FADE, 3));
+    -- /r and /m
+    signal prx      : std_logic := '0';                                  -- ... or a /r setting: two numbers,
+    signal prx2     : std_logic := '0';                                  -- and this is the second
+    signal rk       : unsigned(3 downto 0) := (others => '0');           -- which setting
+    signal ri       : natural range 0 to 5 := 0;
+    signal rone     : std_logic := '0';                                  -- print that one line only
+    signal win_r    : unsigned(1 downto 0) := to_unsigned(DEF_WIN, 2);
+    signal hold_r   : unsigned(2 downto 0) := to_unsigned(DEF_HOLD, 3);
+    signal nsp_r    : unsigned(6 downto 0) := to_unsigned(DEF_NSP, 7);
+    signal filt_r   : unsigned(1 downto 0) := to_unsigned(DEF_FILT, 2);
+    signal catch_r  : std_logic := std_logic(to_unsigned(DEF_CATCH, 1)(0));
+    signal snap_r   : std_logic := '0';
+    signal mi       : natural range 0 to 34 := 0;
+    signal mw       : unsigned(4 downto 0) := (others => '0');
+    -- /x
+    signal pxc      : std_logic := '0';                                  -- ... or the identifier for /x
+    signal xid_r    : std_logic_vector(11 downto 0) := (11 => '1', others => '0');
+    signal xarm_r   : std_logic := '0';
+    signal xdone_s  : std_logic_vector(1 downto 0) := "00";
+    signal xi       : unsigned(7 downto 0) := (others => '0');
+    signal xh       : std_logic := '0';
     signal ptick, ltick : std_logic := '0';                             -- time to ask for a status / to redo the labels
     signal st_rx    : std_logic := '0';                                  -- a MotorStatus of the node went by
     signal st_seen  : std_logic := '0';                                  -- ... since the last time one was due
@@ -359,7 +436,7 @@ architecture rtl of term is
     signal scroll   : std_logic := '0';
 
     -- subroutine registers
-    signal sp       : unsigned(10 downto 0) := (others => '0');          -- text pointer
+    signal sp       : unsigned(11 downto 0) := (others => '0');          -- text pointer
     signal rom_q    : std_logic_vector(7 downto 0) := (others => '0');
     signal hv       : std_logic_vector(31 downto 0) := (others => '0');  -- value for R_HEX / R_FLT
     signal hn       : natural range 0 to 8 := 0;
@@ -409,15 +486,28 @@ architecture rtl of term is
     end function;
 begin
     assert ROWS <= 32 and COLS <= 128 report "term: screen too large" severity failure;
-    assert ROM_N <= 2048 report "term: texts do not fit" severity failure;
+    assert ROM_N <= 4096 report "term: texts do not fit" severity failure;
 
     top_row <= std_logic_vector(top);
     cur_row <= std_logic_vector(cr);
     cur_col <= std_logic_vector(cc);
     on_o    <= term_on;
+    assert T_RX2'length = T_RX1'length and T_RX3'length = T_RX1'length and T_RX4'length = T_RX1'length
+           and T_RX5'length = T_RX1'length
+        report "term: the /r lines must be the same length" severity failure;
+
     ack_en  <= ack_r;
     dvorak  <= dvorak_r;
     fade    <= fade_r;
+    rx_nsp   <= '0' & std_logic_vector(nsp_r) & '0';
+    rx_filt  <= std_logic_vector(filt_r);
+    rx_catch <= catch_r;
+    rx_hold  <= std_logic_vector(hold_r);
+    rx_win   <= std_logic_vector(win_r);
+    m_snap   <= snap_r;
+    x_id     <= xid_r;
+    x_arm    <= xarm_r;
+    x_addr   <= std_logic_vector(xi);
     keylog  <= keylog_r;
     plot_on <= plot_r;
     smp_stb <= smp_i;
@@ -531,6 +621,7 @@ begin
     begin
         if rising_edge(clk) then
             scr_we <= '0'; out_stb <= '0'; tx_go <= '0'; msg_done <= '0';
+            xdone_s <= xdone_s(0) & x_done;
             txb_we <= '0'; lin_we <= '0'; hist_we <= '0';
 
             -- five times a second in watch mode: ask for a status and print the next one
@@ -830,6 +921,9 @@ begin
                     pint <= '0';
                     pgr  <= '0';
                     pfd  <= '0';
+                    prx  <= '0';
+                    prx2 <= '0';
+                    pxc  <= '0';
                     fill_txt <= '0';
                     after_tx <= S_PROMPT;
                     if lin_q = x"6F" or lin_q = x"64" or lin_q = x"63" or lin_q = x"70" or lin_q = x"76" or lin_q = x"74" then
@@ -875,6 +969,26 @@ begin
                         when x"62" =>                   -- b
                             fldi <= 0;
                             st <= S_BUS;
+                        when x"72" =>                   -- r, or r with a setting and its value
+                            ri <= 0; rone <= '0';
+                            if len > 2 then
+                                pint <= '1'; prx <= '1'; st <= S_NUM;
+                            else
+                                st <= S_RXL;
+                            end if;
+                        when x"78" =>                   -- x, or x with an identifier
+                            xi <= (others => '0'); xh <= '0';
+                            if len > 2 then
+                                pint <= '1'; pxc <= '1'; st <= S_NUM;
+                            elsif xdone_s(1) = '1' then
+                                st <= S_XD;
+                            else
+                                say(A_XNONE, S_PROMPT);
+                            end if;
+                        when x"6D" =>                   -- m
+                            snap_r <= not snap_r;
+                            mw <= (others => '1');
+                            st <= S_MET;
                         when x"61" =>                   -- a
                             ack_r <= not ack_r;
                             if ack_r = '0' then say(A_ACKON, S_PROMPT); else say(A_ACKOFF, S_PROMPT); end if;
@@ -937,8 +1051,28 @@ begin
                         st <= S_NUMX;
                     end if;
                 when S_NUMX =>
-                    if pany = '0' or pi < len then          -- no number, or something after it
+                    if prx = '1' and prx2 = '0' and pany = '1' and pi < len then
+                        if pv < 16 then rk <= pv(3 downto 0); else rk <= (others => '0'); end if;
+                        prx2 <= '1';
+                        st   <= S_NUM;                      -- the value follows
+                    elsif pany = '0' or pi < len or (prx = '1' and prx2 = '0') then   -- no number, or something after it
                         say(A_WHAT, S_PROMPT);
+                    elsif prx = '1' then
+                        st   <= S_RXL;                      -- its line of the list shows what it is now
+                        rone <= '1';
+                        if rk = 1 and pv >= 50 and pv <= 85 then
+                            nsp_r <= pv(6 downto 0); ri <= 0;
+                        elsif rk = 2 and pv >= 1 and pv <= 3 then
+                            filt_r <= pv(1 downto 0); ri <= 1;
+                        elsif rk = 3 and pv <= 1 then
+                            catch_r <= pv(0); ri <= 2;
+                        elsif rk = 4 and pv <= 7 then
+                            hold_r <= pv(2 downto 0); ri <= 3;
+                        elsif rk = 5 and pv <= 2 then
+                            win_r <= pv(1 downto 0); ri <= 4;
+                        else
+                            say(A_RANGE, S_PROMPT);
+                        end if;
                     elsif pint = '1' and pfd = '1' then
                         if pv < 8 then
                             fade_r   <= std_logic_vector(pv(2 downto 0));
@@ -947,6 +1081,14 @@ begin
                         else
                             say(A_RANGE, S_PROMPT);
                         end if;
+                    elsif pint = '1' and pxc = '1' then
+                        if pv < 2048 then
+                            xid_r <= '0' & std_logic_vector(pv(10 downto 0));
+                        else
+                            xid_r <= (11 => '1', others => '0');
+                        end if;
+                        xarm_r <= not xarm_r;
+                        say(A_XARM, S_PROMPT);
                     elsif pint = '1' and pgr = '1' then
                         -- plot speed: the next step of 1, 2, 5 at or below what was asked
                         if    pv >= 1000 then pper <= CLK_HZ / 1000 - 1;
@@ -1049,6 +1191,66 @@ begin
                 when S_BUS2 =>
                     fldi <= fldi + 1;
                     hn <= 8; hret <= S_BUS; st <= R_HEX;
+
+                when S_RXL =>                           -- /r: the five settings, each with its value (or one)
+                    if ri = 5 then
+                        st <= S_PROMPT;
+                    else
+                        say(A_RX1 + ri * T_RX1'length, S_RXL2);
+                    end if;
+                when S_RXL2 =>
+                    case ri is
+                        when 0      => bin <= resize(nsp_r, 20);
+                        when 1      => bin <= resize(filt_r, 20);
+                        when 2      => bin <= (0 => catch_r, others => '0');
+                        when 3      => bin <= resize(hold_r, 20);
+                        when others => bin <= resize(win_r, 20);
+                    end case;
+                    frac <= '0'; bret <= S_RXL3; st <= R_BCD;
+                when S_RXL3 =>
+                    ri <= ri + 1;
+                    if rone = '1' then putc(LF, S_PROMPT); else putc(LF, S_RXL); end if;
+
+                when S_XD =>                            -- /x: 16 lines of 16 bytes of U2, then the same of U1
+                    st <= S_XD1;
+                when S_XD1 =>                           -- (a clock for the memory)
+                    st <= S_XD2;
+                when S_XD2 =>
+                    if xh = '0' then hv(7 downto 0) <= x_data(15 downto 8); else hv(7 downto 0) <= x_data(7 downto 0); end if;
+                    hn <= 2; hret <= S_XD3; st <= R_HEX;
+                when S_XD3 =>
+                    if xi(3 downto 0) /= 15 then
+                        xi <= xi + 1;
+                        st <= S_XD;
+                    elsif xh = '0' then
+                        xh <= '1';
+                        xi <= xi - 15;
+                        putc(' ', S_XD);
+                    else
+                        xh <= '0';
+                        xi <= xi + 1;
+                        if xi = 255 then putc(LF, S_PROMPT); else putc(LF, S_XD); end if;
+                    end if;
+
+                when S_MET =>                           -- /m: wait for the counts to come over, then two rows of 17
+                    mi <= 0;
+                    if mw = 0 then say(A_MHEAD, S_MET1); else mw <= mw - 1; end if;
+                when S_MET1 =>
+                    if mi = 0 then
+                        say(A_MREC, S_MET2);
+                    elsif mi = 17 then
+                        say(A_MDOM, S_MET2);
+                    elsif mi = 34 then
+                        putc(LF, S_PROMPT);
+                    else
+                        st <= S_MET2;
+                    end if;
+                when S_MET2 =>
+                    putc(' ', S_MET3);
+                when S_MET3 =>
+                    hv(11 downto 0) <= m_hist(12 * mi + 11 downto 12 * mi);
+                    mi <= mi + 1;
+                    hn <= 3; hret <= S_MET1; st <= R_HEX;
 
                 -- the graph covers the upper rows: move the prompt to the bottom of the screen
                 when S_GON =>

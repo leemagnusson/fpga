@@ -16,6 +16,14 @@
 --
 -- Bit rates: 1 Mbit/s nominal (75 % sample point, NOM_SP_TQ), 8 Mbit/s data phase (70 %).
 -- The defaults are what a real bus showed: 75 % nodes, release 80 ns late.
+-- Other buses:
+--   -gRX_LATE_NS=4 -gBOUNCE_NS=17   a fast transmitter on a bus that rings, as measured: the tap sees
+--                                   the bus let go 4 ns after the bit, for 6 ns, then 17 ns of dominant
+--                                   again. Needs cfg_win 0 (the default)
+--   -gRX_LATE_NS=118 -gCATCH=1 -gWIN=2   only 7 ns of a lone recessive data bit are left, which the
+--                                   decoder has to catch between two clock edges
+--   -gNOTCH_NS=6                    6 ns of recessive 20 ns after every edge to dominant (a reflection;
+--                                   cfg_hold)
 -- Prints "TB PASSED" and stops, or fails an assertion. Needs the CTU core in
 -- library ctu_can_fd_rtl (see sim/run_canfd.sh).
 library ieee;
@@ -29,7 +37,19 @@ use ctu_can_fd_rtl.can_types_pkg.all;
 entity tb_canfd is
     generic (
         RX_LATE_NS : natural := 80;    -- extra delay of the tap receiver on dominant -> recessive, ns
-        NOM_SP_TQ  : natural := 15     -- the nodes' nominal sample point in 50 ns quanta of 20 (15: 75 %)
+        NOM_SP_TQ  : natural := 15;    -- the nodes' nominal sample point in 50 ns quanta of 20 (15: 75 %)
+        -- the decoder's run-time settings, for the core alone and as the top level's power-up values
+        CATCH      : natural range 0 to 1 := 0;     -- catch recessive pulses shorter than a clock
+        FILT       : natural range 1 to 3 := 2;     -- edge filter
+        NSP        : natural := 130;                -- nominal sample point, half clocks
+        HOLD       : natural range 0 to 7 := 5;     -- no recessive for this many clocks after a falling edge
+        WIN        : natural range 0 to 2 := 0;     -- recessive this many clocks after a bit still counts for it
+        -- a reflection: NOTCH_NS of recessive at the tap, NOTCH_AT_NS after every edge to dominant (0: none)
+        NOTCH_NS    : natural := 0;
+        NOTCH_AT_NS : natural := 20;
+        -- ringing: after the tap sees the bus let go it sees 6 ns of recessive, then BOUNCE_NS of dominant
+        -- again, and only then recessive (0: none)
+        BOUNCE_NS   : natural := 0
     );
 end entity tb_canfd;
 
@@ -55,6 +75,7 @@ architecture sim of tb_canfd is
     signal force_dom : std_logic := '0';      -- a disturbance on the real bus
     signal mon_flip  : std_logic := '0';      -- a bit error only the monitor sees
     signal line_dom  : std_logic := '0';      -- what the tap receivers see
+    signal notch     : std_logic := '0';      -- ... less this
     signal swap      : std_logic := '0';      -- CANH/CANL swapped at the tap
     signal t1s_mode  : std_logic := '0';      -- drive the pins like a T1S bus instead
     signal t1s_rx, t1s_rxn : std_logic := '1';
@@ -114,12 +135,22 @@ begin
     begin
         if bus_lvl = '0' then
             line_dom <= transport '1' after 8 ns;
-        else
+        elsif BOUNCE_NS = 0 then
             line_dom <= transport '0' after 8 ns + RX_LATE;
+        else
+            line_dom <= transport '0' after 8 ns + RX_LATE, '1' after 14 ns + RX_LATE,
+                                  '0' after 14 ns + RX_LATE + BOUNCE_NS * 1 ns;
         end if;
     end process;
 
-    mon_rxd <= not (line_dom xor mon_flip);
+    process (bus_lvl)
+    begin
+        if bus_lvl = '0' and NOTCH_NS /= 0 then
+            notch <= transport '1' after 8 ns + NOTCH_AT_NS * 1 ns, '0' after 8 ns + (NOTCH_AT_NS + NOTCH_NS) * 1 ns;
+        end if;
+    end process;
+
+    mon_rxd <= not ((line_dom and not notch) xor mon_flip);
     pin_rxn <= t1s_rxn when t1s_mode = '1' else mon_rxd when swap = '0' else '1';
     pin_rx  <= t1s_rx  when t1s_mode = '1' else mon_rxd when swap = '1' else '1';
 
@@ -131,10 +162,14 @@ begin
             ev_ack => ev_ack, ev_nak => ev_nak, ev_ok => ev_ok, ev_ovl => ev_ovl,
             ev_crc_err => ev_crc_err, ev_stuff_err => ev_stuff_err, ev_form_err => ev_form_err,
             busy => busy, data_phase => data_phase, id => c_id, ide => c_ide,
-            fdf => c_fdf, brs => c_brs, dlc => c_dlc);
+            fdf => c_fdf, brs => c_brs, dlc => c_dlc,
+            cfg_nsp => to_unsigned(NSP, 9), cfg_filt => to_unsigned(FILT, 2),
+            cfg_catch => std_logic(to_unsigned(CATCH, 1)(0)), cfg_hold => to_unsigned(HOLD, 3),
+            cfg_win => to_unsigned(WIN, 2));
 
     dut_top : entity work.top
-        generic map (G_SIM => true, G_VMODE => 0)
+        generic map (G_SIM => true, G_VMODE => 0, G_RX_NSP => NSP / 2, G_RX_FILT => FILT, G_RX_CATCH => CATCH,
+                     G_RX_HOLD => HOLD, G_RX_WIN => WIN)
         port map (
             clk => clk, sw => sw, led => led,
             btnC => '0', btnU => '0', btnD => '0', btnL => '0', btnR => '0',

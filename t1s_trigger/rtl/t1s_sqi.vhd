@@ -24,6 +24,8 @@ entity t1s_sqi is
         rxn_i      : in  std_logic;       -- Pmod receiver U2 pin
         rx_o       : out std_logic;       -- pass-through for dme_rx
         rxn_o      : out std_logic;
+        s_rx_o     : out std_logic_vector(7 downto 0);   -- the 1 ns samples (clk_div), for can_meter
+        s_rxn_o    : out std_logic_vector(7 downto 0);
         min_n      : in  unsigned(13 downto 0) := to_unsigned(64, 14);
         sqi        : out unsigned(4 downto 0);
         sqi_valid  : out std_logic;
@@ -39,6 +41,9 @@ architecture rtl of t1s_sqi is
     signal tot_n   : unsigned(13 downto 0);
     signal tot_tgl : std_logic;
 begin
+    s_rx_o  <= s_rx;
+    s_rxn_o <= s_rxn;
+
     u_os_rx : entity work.oversample_in
         generic map (G_SIM => G_SIM)
         port map (clk => clk_fast, clk90 => clk_f90, clk_div => clk_div, d => rx_i, o => rx_o, q => s_rx);

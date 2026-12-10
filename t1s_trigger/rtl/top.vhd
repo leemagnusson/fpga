@@ -16,6 +16,12 @@ entity top is
         G_SIM            : boolean  := false;     -- behavioural clocks / samplers instead of MMCM and ISERDES
         SQI_FLOOR2_X256  : natural  := 0;         -- receiver jitter floor for the SQI+ scale, ns^2 x 256
         G_VMODE          : natural  := 2;         -- VGA mode (vga_pkg): 0 640x480, 1 720p, 2 1080p, 3 1920x2160@30, 4 1280x1024
+        -- the CAN decoder's timing settings at power-up (the terminal's /r 1 to 5, see canfd_rx.vhd)
+        G_RX_NSP         : natural range 50 to 85 := 65;
+        G_RX_FILT        : natural range 1 to 3 := 2;
+        G_RX_CATCH       : natural range 0 to 1 := 0;
+        G_RX_HOLD        : natural range 0 to 7 := 5;
+        G_RX_WIN         : natural range 0 to 2 := 0;
         G_SC_RING_AW     : positive := 12;        -- bus view: its recording is 2**this columns; more lets triggers come
                                                   -- closer together for longer before one is dropped (vga_scope)
         TERM_CLK_HZ      : positive := 100_000_000;  -- the terminal's idea of a second (shrunk by the simulation)
@@ -158,6 +164,21 @@ architecture rtl of top is
     signal kb_raw    : std_logic_vector(63 downto 0);
     signal plot_on, plot_clr, smp_stb, lab_we, plot_area : std_logic;
     signal sc_fade   : std_logic_vector(2 downto 0);
+    -- CAN decoder settings and the pulse meter (terminal: /r, /m)
+    signal rx_nsp    : std_logic_vector(8 downto 0);
+    signal rx_filt   : std_logic_vector(1 downto 0);
+    signal rx_catch  : std_logic;
+    signal rx_hold   : std_logic_vector(2 downto 0);
+    signal rx_win    : std_logic_vector(1 downto 0);
+    signal m_snap    : std_logic;
+    signal m_hist    : std_logic_vector(407 downto 0);
+    signal s_rx, s_rxn : std_logic_vector(7 downto 0);
+    -- the 1 ns recording (terminal: /x)
+    signal x_id      : std_logic_vector(11 downto 0);
+    signal x_arm, x_done : std_logic;
+    signal x_trig    : std_logic := '0';
+    signal x_addr    : std_logic_vector(7 downto 0);
+    signal x_data    : std_logic_vector(15 downto 0);
     signal sc_clear  : std_logic;
     signal smp       : std_logic_vector(127 downto 0);
     signal lab_addr, lab_data : std_logic_vector(7 downto 0);
@@ -187,6 +208,7 @@ begin
         generic map (G_SIM => G_SIM, FLOOR2_X256 => SQI_FLOOR2_X256)
         port map (clk => clk, clk_fast => clk_fast, clk_f90 => clk_f90, clk_div => clk_div,
                   rx_i => ja1_rx, rxn_i => ja10_rxn, rx_o => rx_p, rxn_o => rxn_p,
+                  s_rx_o => s_rx, s_rxn_o => s_rxn,
                   sqi => sqi, sqi_valid => sqi_valid, var_x256 => var_x256, var_valid => var_valid,
                   edge_dbg => open);
 
@@ -219,7 +241,26 @@ begin
             dbg_state => c_state, in_data => c_in_data, rx_byte => c_byte, rx_byte_stb => c_byte_stb,
             bit_stb => c_bit_stb, bit_stuff => c_bit_stuff,
             fld => c_fld, fld_val => c_fld_val, fld_nd => c_fld_nd, fld_stb => c_fld_stb,
-            idle => c_idle, ack_dom => c_ack_dom);
+            idle => c_idle, ack_dom => c_ack_dom,
+            cfg_nsp => unsigned(rx_nsp), cfg_filt => unsigned(rx_filt), cfg_catch => rx_catch,
+            cfg_hold => unsigned(rx_hold), cfg_win => unsigned(rx_win));
+
+    -- how long the short pulses are (1 ns samples, in their clock domain)
+    u_meter : entity work.can_meter
+        port map (clk => clk_div, s_rx => s_rx, s_rxn => s_rxn, can_pos => can_pos, snap => m_snap, hist => m_hist);
+
+    -- the tap at 1 ns, from the bit-rate switch of a frame the terminal asked for
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if c_brs = '1' and (x_id(11) = '1' or (c_ide = '0' and c_id(28 downto 18) = x_id(10 downto 0))) then
+                x_trig <= not x_trig;
+            end if;
+        end if;
+    end process;
+    u_snap : entity work.tap_snap
+        port map (clk => clk_div, s_rx => s_rx, s_rxn => s_rxn, arm => x_arm, trig => x_trig, done => x_done,
+                  rclk => clk, raddr => x_addr, rdata => x_data);
 
     -- the four ID switches are compared with the low four bits of the identifier
     c_idlow <= c_id(3 downto 0) when c_ide = '1' else c_id(21 downto 18);
@@ -473,7 +514,8 @@ begin
     key_stb <= kb_stb or ser_stb;
 
     u_term : entity work.term
-        generic map (CLK_HZ => TERM_CLK_HZ, ROWS => TERM_ROWS)
+        generic map (CLK_HZ => TERM_CLK_HZ, ROWS => TERM_ROWS, DEF_NSP => G_RX_NSP, DEF_FILT => G_RX_FILT,
+                     DEF_CATCH => G_RX_CATCH, DEF_HOLD => G_RX_HOLD, DEF_WIN => G_RX_WIN)
         port map (clk => clk, key => key, key_stb => key_stb,
                   scr_we => t_we, scr_addr => t_addr, scr_data => t_data,
                   top_row => t_top, cur_row => t_crow, cur_col => t_ccol, on_o => term_on,
@@ -484,7 +526,9 @@ begin
                   tx_done => ktx_done, tx_ok => ktx_ok, ack_en => term_ack, dvorak => kb_dvorak,
                   plot_on => plot_on, plot_clr => plot_clr, smp => smp, smp_stb => smp_stb,
                   lab_we => lab_we, lab_addr => lab_addr, lab_data => lab_data, pstats => pstats, stats => t_stats,
-                  fade => sc_fade, fade_clr => sc_clear);
+                  fade => sc_fade, fade_clr => sc_clear,
+                  rx_nsp => rx_nsp, rx_filt => rx_filt, rx_catch => rx_catch, rx_hold => rx_hold, rx_win => rx_win, m_snap => m_snap, m_hist => m_hist,
+                  x_id => x_id, x_arm => x_arm, x_done => x_done, x_addr => x_addr, x_data => x_data);
 
     u_tx : entity work.canfd_tx
         port map (clk => clk, en => mode_can, rxd => can_rxd, bus_idle => c_idle,

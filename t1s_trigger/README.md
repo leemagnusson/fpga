@@ -235,7 +235,7 @@ The video mode is fixed at build time (`G_VMODE` on `top`, table in
 | 0 | 640 x 480, 60 Hz | 25 MHz | works everywhere, coarse |
 | 1 | 1280 x 720, 60 Hz | 74.25 MHz | |
 | 2 | 1920 x 1080, 60 Hz | 148.5 MHz | default |
-| 3 | 1920 x 2160, 30 Hz | 148.5 MHz | not a standard mode: 1080p timing with twice the lines, to fill half of a 4K monitor showing two inputs side by side. An adapter or monitor may refuse it |
+| 3 | 1920 x 2160, 30 Hz | 148.5 MHz | not a standard mode: 1080p timing with twice the lines, to fill half of a 4K monitor showing two inputs side by side. An adapter or monitor may refuse it: a Dell U2723QE showed no picture (2026-12-10) |
 | 4 | 1280 x 1024, 60 Hz | 108 MHz | |
 
 VGA cannot carry 1920 x 2160 at 60 Hz: that needs a pixel clock near 300 MHz,
@@ -298,6 +298,11 @@ port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
 | `/a` | acknowledge other nodes' frames, on / off (off at power-up) |
 | `/k` | keyboard layout: Dvorak (the default) or QWERTY. The serial port is not affected |
 | `/b` | bus counts in hex: frame starts, good frames, errors, frames without acknowledge, acknowledges given, why the last send failed; then the last eight keyboard scan codes and the last eight keys taken |
+| `/r` | the CAN decoder's five timing settings and what they are now (see "Decoder timing from the terminal") |
+| `/r 5 0` | set number 5 to 0 (and print its line) |
+| `/m` | pulse lengths at the tap since the last `/m`, in 1 ns steps: how much is left of a lone recessive data bit, and whether there are glitches |
+| `/x 385` | record the tap at 1 ns for 2 µs from the bit-rate switch of the next frame with identifier 385 (decimal; 2048: any frame) |
+| `/x` | print that recording |
 | `/h` | help |
 
 A command is sent once; the motor does what its firmware does with a single
@@ -407,11 +412,73 @@ Its bit timing is its own and does not have to match the bus settings:
   limits below): 65 ns with one node and 100 ns with another were measured,
   which leaves only the last 20 to 30 ns of a lone 125 ns recessive bit.
   Dominant edges are on time, so a bit counts as recessive if the bus was
-  seen recessive at any time in it.
+  seen recessive at any time in it. "In it" ends about 10 ns before the
+  bit does, by the decoder's clock: a fast transmitter lets go of the bus at
+  once, and what the tap shows right after the bit belongs to the next one.
+  How this is done has settings, see below.
 - The length of the BRS bit depends on the transmitter's sample points. The
   decoder measures it on the edge into the (normally dominant) ESI bit and
   uses the last measurement for the CRC delimiter and for frames whose ESI
   bit is recessive.
+
+**Decoder timing from the terminal.** `/r` lists five settings of the decoder
+and `/r 5 0` sets one. They take effect at once and are back at their
+power-up values after a reset (generics `G_RX_NSP`, `G_RX_FILT`, `G_RX_CATCH`,
+`G_RX_HOLD`, `G_RX_WIN` of `top`).
+
+| `/r` | what | range | power-up |
+|------|------|-------|----------|
+| 1 | nominal sample point, % of the bit. Later tolerates slower edges, but it must stay ahead of the point where the sender switches rate (its own sample point) | 50 to 85 | 65 |
+| 2 | edge filter: samples in a row (10 ns each) that must agree before a level change counts as an edge | 1 to 3 | 2 |
+| 3 | data phase: catch recessive pulses shorter than a clock (under 10 ns). They count as "seen recessive" and as edges to synchronise on. For a bus that lets go more than 105 ns late, together with 5 at 2. Not on a bus that rings: the ringing becomes bits | 0, 1 | 0 |
+| 4 | data phase: recessive does not count for this many clocks (10 ns each) after a falling edge. Covers a reflection of that edge | 0 to 7 | 5 |
+| 5 | data phase: a recessive level this many clocks after the end of a bit still counts for that bit. 0 for a transmitter that lets go at once; 2 reaches 15 ns past the bit and catches the last few ns of a lone recessive bit on a slow bus | 0 to 2 | 0 |
+
+Which values a bus needs can be measured. `/m` prints two rows of counts (hex,
+since the last `/m`) of the pulses the tap saw, by length: 4 ns per column from
+0 to 63 ns, and one column for 64 to 127 ns. Longer pulses, which is all of
+the nominal phase, are not counted (`rtl/can_meter.vhd`, from the 1 ns samples
+of the SQI+ front end).
+
+```
+can 1> /m
+pulse lengths at the tap since the last /m (counts in hex, fff: 4095 or more)
+ns    0   4   8  12  16  20  24  28  32  36  40  44  48  52  56  60 64+
+rec a67 32c 00e 000 000 000 000 000 000 027 556 095 106 00c 000 000 2f8
+dom 98d 000 000 125 323 047 000 000 000 000 000 000 000 000 000 000 000
+```
+
+- `rec`, 12 ns and up: the lone recessive bits of the data phase. One is
+  125 ns less the time the tap sees the bus let go late, so 36 to 55 ns means
+  70 to 89 ns late (the motor here) and the last column 61 ns late or less
+  (the PC's card). Under 20 ns settings 3 and 5 have to be 1 and 2; nothing
+  left means the bus is too slow for this tap.
+- `dom`, 12 to 23 ns: there are no dominant bits this short. This is
+  ringing: one such pulse for every dominant stretch of the card's frames.
+- The first columns of both rows are the edges of those, and chatter while a
+  slow edge crosses the threshold.
+
+`/x` shows where they are. `/x 1278` waits for a rate-switched frame with
+identifier 0x4FE and records both receivers for 2048 ns from its BRS bit;
+`/x` prints the recording as 16 lines of 128 ns, receiver U2 then U1, one hex
+digit per 4 ns, a 0 bit where that receiver is asserted
+(`rtl/tap_snap.vhd`). `tools/x_wave.py` turns a saved print into run lengths
+and a picture. The PC's card and the motor on the same 1 / 8 Mbit/s bus
+(`D` dominant, `r` recessive, ns):
+
+```
+card   r92 D129 r1 D1 r1 D21 r96 D380 r7 D15 r98 D130 r6 D16 r1 D1 r96 D130 r6 D17 r97 ...
+motor  r89 D195 r547 D194 r52 D324 r46 D198 r294 ...
+```
+
+The motor's dominant bit comes out 70 ns too long and its lone recessive bit
+is 46 to 52 ns: a slow edge, as described under "Late release" below. The card
+lets go 4 ns after the bit ends, for 6 ns, then the line swings back over the
+tap's 0.1 V for 16 ns and only then stays recessive. A decoder that still
+counts recessive seen 15 ns after a bit for that bit (setting 5 at 2, how it
+was until this was measured) reads every one of the card's dominant bits that
+is followed by a recessive one as recessive whenever its clock lands in those
+6 ns, and loses every rate-switched frame of the card.
 
 The switches, LEDs and OLED slots keep their positions; 4, 8 and 9 keep their
 meaning:
@@ -447,9 +514,16 @@ Limits and things not yet tried:
   sample point) dominant bits came out 40 ns too long from one node and 80 ns
   from another, with a 10 to 20 ns wobble at the end, and the other receiver
   showed a 100 ns undershoot after each one. The decoder reads this cleanly;
-  in simulation it tolerates up to 95 ns (it fails at 110 ns) with node
-  sample points from 70 to 90 %. A bus that lets go more slowly than that
-  will show false stuff and CRC errors. Glitches under 20 ns are filtered.
+  in simulation it tolerates up to 105 ns as it starts up, and 122 ns with
+  `/r 3 1` and `/r 5 2` (which a bus that rings does not survive, see
+  "Decoder timing from the terminal"). A bus that lets go more slowly than
+  that will show false stuff and CRC errors: at 125 ns nothing of a lone
+  recessive bit reaches the receiver, and no setting brings it back. `/m`
+  shows how close a bus is.
+- **Ringing.** A CAN transceiver, switching at 0.5 to 0.9 V, does not notice
+  the line swinging back to 0.2 V after a fast edge; the tap does. What was
+  measured is handled (above); ringing that lasts longer than a clock or two
+  would need the edge filter (`/r 2 3`) or a better terminated bus.
 - Bit rates are fixed at build time.
 - The ID trigger only compares four bits, because there are only four
   switches.
@@ -524,7 +598,8 @@ receivers' floor then goes into `SQI_FLOOR2_X256`.
   (32 bit times of silence each, or one per transmission) to attribute each
   packet to a PLCA node ID.
 - `rtl/proto_detect.vhd`, `rtl/canfd_rx.vhd`: the CAN side, see
-  [CAN and CAN FD](#can-and-can-fd).
+  [CAN and CAN FD](#can-and-can-fd). `rtl/can_meter.vhd`, `rtl/tap_snap.vhd`:
+  the pulse lengths and the 1 ns recording for the terminal's `/m` and `/x`.
 - `rtl/top.vhd`: switches, LEDs, display, pulse stretching.
 - `rtl/oled_status.vhd`: the OLED subsystem (rate counters, text screen, SSD1331 driver).
 
@@ -580,7 +655,9 @@ All are run by `ci/check.sh`; the Vivado workflow builds the bitstream.
 two CTU CAN FD controllers from `third_party/CTU-CAN-FD` on a simulated bus,
 one sending and one acknowledging, with a clock 0.3 % off the monitor's and a
 tap model that releases dominant 80 ns late (generics `RX_LATE_NS`,
-`NOM_SP_TQ` for the nodes' sample point), and
+`NOM_SP_TQ` for the nodes' sample point; CI runs it a second time as the
+fast, ringing transmitter that was measured, `-gRX_LATE_NS=4 -gBOUNCE_NS=17`;
+the decoder's settings are generics too), and
 checks that the decoder agrees with them on 38 frames: classic and FD, base
 and extended, every data length class, all-zero and all-one data, frames
 whose CRC or data field ends on a stuff bit. It then flips a bit only the
