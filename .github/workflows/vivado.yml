@@ -120,3 +120,22 @@ jobs:
             ${{ matrix.project }}/reports/
             ${{ matrix.project }}/vivado.log
             ${{ matrix.project }}/build/**/runme.log
+
+  # The one check branch protection asks for. It always reports, and passes
+  # when every build passed or was left out on purpose (no runner, a fork's
+  # pull request, a change that needs no build). A job skipped because the one
+  # before it failed counts as passed for GitHub; not here.
+  gate:
+    name: Vivado passed
+    needs: [changes, implement]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the jobs above
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.implement.result }}
+        run: |
+          echo "Select builds: $CHANGES, builds: $BUILD"
+          case "$CHANGES" in success | skipped) ;; *) exit 1 ;; esac
+          case "$BUILD" in success | skipped) ;; *) exit 1 ;; esac
