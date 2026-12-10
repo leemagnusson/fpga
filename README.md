@@ -40,6 +40,13 @@ files to `ci/changed.sh`:
 reading files from a new place, add the place there. To see what a change
 selects: `ci/changed.sh origin/main...HEAD`.
 
+Each workflow ends with a job that always reports: "CI passed" and "Vivado
+passed". They pass when the jobs before them passed or were left out on
+purpose, and they are the two checks `main` requires before a pull request can
+merge (Settings -> Branches). Require these, not the build jobs: a build job
+has no fixed name, and a skipped one counts as passed even when it was skipped
+because "Select builds" failed.
+
 ### `ci.yml` (runs everywhere, no setup)
 
 Runs on GitHub-hosted runners in the `hdlc/ghdl:yosys` container and executes

@@ -57,3 +57,21 @@ jobs:
           yosys -V
       - name: Build and simulate all projects
         run: ci/check.sh
+
+  # The one check branch protection asks for. It always reports, and passes
+  # when the jobs above passed or were left out on purpose. A job skipped
+  # because the one before it failed counts as passed for GitHub; not here.
+  gate:
+    name: CI passed
+    needs: [changes, opensource]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the jobs above
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.opensource.result }}
+        run: |
+          echo "Select builds: $CHANGES, build checks: $BUILD"
+          [ "$CHANGES" = success ] || exit 1
+          case "$BUILD" in success | skipped) ;; *) exit 1 ;; esac
