@@ -13,6 +13,7 @@ read_vhdl -vhdl2008 rtl/seg7.vhd
 read_vhdl -vhdl2008 rtl/t1s_monitor.vhd
 read_vhdl -vhdl2008 rtl/proto_detect.vhd
 read_vhdl -vhdl2008 rtl/canfd_rx.vhd
+read_vhdl -vhdl2008 rtl/can_src.vhd
 read_vhdl -vhdl2008 rtl/can_meter.vhd
 read_vhdl -vhdl2008 rtl/tap_snap.vhd
 read_vhdl -vhdl2008 rtl/oled_font_pkg.vhd

@@ -39,8 +39,18 @@ its ground lands on FPGA pins; nothing is damaged, nothing works.
 | 6, 12 | | | 3.3 V | | |
 
 `can_pmod_jc.xdc` holds these as constraints and `pinmap.json` as data; both
-are written by `gen_xdc.py` from the netlist. The FPGA design does not use
-the board yet.
+are written by `gen_xdc.py` from the netlist, with the port names of
+`../../rtl/top.vhd`; the same four lines are in
+`../../constraints/top_physical.xdc`. The receive pin gets a pull-up there,
+so an empty socket reads as an idle bus.
+
+**What the FPGA does with it.** It listens on JC10 all the time. One frame
+with a good CRC and this board is the bus in use, in place of the tap on JA:
+triggers, counters, bus view and terminal read it, the terminal sends and
+acknowledges through it, and D1 lights. It gives the bus back to the tap
+only after 3 s without a good frame here and then a good frame there. STB is
+held low. See "CAN Pmod on JC" in [the project README](../../README.md).
+This is simulated with a model of the transceiver; no board exists yet.
 
 ## Connectors and jumpers
 
@@ -51,7 +61,7 @@ the board yet.
 | J3  | 1 x 3 header, same bus | 1 = CANH, 2 = CANL, 3 = GND (marked H, L, G) |
 | JP1 | 1 x 2 header + shunt, "TERM" | shunt on: 120 R across the bus. Leave it off unless this board is one end of the bus |
 | JP2 | 1 x 2 header + shunt, "TX" | shunt off: the board cannot drive the bus, whatever the FPGA does. Shunt on: the FPGA can acknowledge and send |
-| D1  | green LED | the FPGA's to drive |
+| D1  | green LED | lit while this board is the bus in use |
 
 ## Parts
 

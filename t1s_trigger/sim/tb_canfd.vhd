@@ -8,7 +8,8 @@
 --   node A --tx--+
 --                +-- wired-AND bus --+--> both nodes' rx
 --   node B --tx--+                   +--> tap receiver model --> canfd_rx (core alone)
---                                                           +--> top (autodetect, triggers)
+--                                    |                      +--> top (autodetect, triggers)
+--                                    +--> CAN Pmod model (a transceiver's RXD) --> top, connector JC
 --
 -- The receiver model turns dominant into one of the two Pmod receiver outputs
 -- going low, and lets go of it late (RX_LATE_NS), which is what the low RS-485
@@ -81,6 +82,14 @@ architecture sim of tb_canfd is
     signal t1s_rx, t1s_rxn : std_logic := '1';
     signal pin_rx, pin_rxn : std_logic;
     signal mon_rxd   : std_logic;
+    -- the CAN Pmod on JC: a TCAN3414's RXD (55 ns behind the bus, typical in its data sheet)
+    signal pmod_on   : std_logic := '0';      -- plugged in
+    signal tap_off   : std_logic := '0';      -- the tap shows nothing
+    signal pm_rxd, pm_txd, pm_led : std_logic;
+    signal n_ptx     : natural := 0;
+    -- can_src alone, for the way back to a 10BASE-T1S bus
+    signal s_main, s_watch, s_t1s : std_logic := '0';
+    signal s_use, s_restart : std_logic;
 
     -- the decoder alone
     signal ev_sof, ev_arb, ev_fdf, ev_brs, ev_esi, ev_ack, ev_nak, ev_ok, ev_ovl,
@@ -151,8 +160,15 @@ begin
     end process;
 
     mon_rxd <= not ((line_dom and not notch) xor mon_flip);
-    pin_rxn <= t1s_rxn when t1s_mode = '1' else mon_rxd when swap = '0' else '1';
-    pin_rx  <= t1s_rx  when t1s_mode = '1' else mon_rxd when swap = '1' else '1';
+    pin_rxn <= t1s_rxn when t1s_mode = '1' else '1' when tap_off = '1' else mon_rxd when swap = '0' else '1';
+    pin_rx  <= t1s_rx  when t1s_mode = '1' else '1' when tap_off = '1' else mon_rxd when swap = '1' else '1';
+    pm_rxd  <= transport (bus_lvl or not pmod_on) after 55 ns;
+    process (pm_txd) begin if falling_edge(pm_txd) then n_ptx <= n_ptx + 1; end if; end process;
+
+    dut_src : entity work.can_src
+        generic map (HOLD_CLKS => 100)
+        port map (clk => clk, main_good => s_main, watch_good => s_watch, t1s_good => s_t1s,
+                  use_pmod => s_use, restart => s_restart);
 
     -- ---- devices under test -----------------------------------------------------
     dut_core : entity work.canfd_rx
@@ -169,14 +185,15 @@ begin
 
     dut_top : entity work.top
         generic map (G_SIM => true, G_VMODE => 0, G_RX_NSP => NSP / 2, G_RX_FILT => FILT, G_RX_CATCH => CATCH,
-                     G_RX_HOLD => HOLD, G_RX_WIN => WIN)
+                     G_RX_HOLD => HOLD, G_RX_WIN => WIN, G_PMOD_HOLD => 50_000)
         port map (
             clk => clk, sw => sw, led => led,
             btnC => '0', btnU => '0', btnD => '0', btnL => '0', btnR => '0',
             seg => seg, dp => dp, an => an,
             ja1_rx => pin_rx, ja2_trig0 => trig0, ja3_trig1 => trig1,
             ja4_trig2 => trig2, ja7_trig3 => trig3, ja8_de => open, ja9_txd => open,
-            ja10_rxn => pin_rxn);
+            ja10_rxn => pin_rxn,
+            jc3_stb => open, jc4_txd => pm_txd, jc9_led => pm_led, jc10_rxd => pm_rxd);
 
     process (clk)
     begin
@@ -209,6 +226,16 @@ begin
 
     stimulus : process
         alias top_mode_can is << signal dut_top.mode_can : std_logic >>;
+        alias top_use_pmod is << signal dut_top.use_pmod : std_logic >>;
+
+        procedure pulse(signal s : out std_logic) is
+        begin
+            wait until rising_edge(clk);
+            s <= '1';
+            wait until rising_edge(clk);
+            s <= '0';
+            wait until rising_edge(clk);
+        end procedure;
 
         procedure check(name : string; actual, expected : integer) is
         begin
@@ -457,6 +484,73 @@ begin
         wait for 20 us;
         good("CAN again", 16#127#, false, false, false, false, 1, 3);
         check("mode is CAN again", b2i(top_mode_can), 1);
+
+        -- ---- the CAN Pmod on JC -------------------------------------------------
+        -- It is on the same bus here. Plugged in and idle it changes nothing; one good
+        -- frame on it and it is the bus in use.
+        check("CAN Pmod: not in use at first", b2i(top_use_pmod), 0);
+        pmod_on <= '1';
+        wait for 50 us;
+        check("CAN Pmod: an idle bus does not select it", b2i(top_use_pmod), 0);
+        t0 := n_trig0;
+        good("CAN Pmod, first", 16#128#, false, true, true, false, 15, 3);   -- spent on the change
+        check("CAN Pmod: in use after one good frame", b2i(top_use_pmod), 1);
+        check("CAN Pmod: its LED", b2i(pm_led), 1);
+        check("CAN Pmod: mode is CAN", b2i(top_mode_can), 1);
+        tap_off <= '1';                                 -- from here the top level can only read the Pmod
+        good("CAN Pmod, classic", 16#129#, false, false, false, false, 8, 3);
+        good("CAN Pmod, FD 64 BRS", 16#12A#, false, true, true, false, 15, 7);
+        good("CAN Pmod, FD 1 BRS", 16#12B#, true, true, true, false, 1, 9);
+        check("top: decodes on the CAN Pmod", n_trig0 - t0, 3);
+        -- a quiet bus stays in use, however long, while the tap shows nothing
+        wait for 800 us;
+        check("CAN Pmod: still in use after a quiet time", b2i(top_use_pmod), 1);
+        good("CAN Pmod, after the quiet time", 16#12C#, false, true, true, false, 4, 3);
+        check("top: still decodes on the CAN Pmod", n_trig0 - t0, 4);
+        -- both live: the Pmod stays in use
+        tap_off <= '0';
+        good("both live, 1", 16#12D#, false, true, true, false, 4, 3);
+        good("both live, 2", 16#12E#, false, true, true, false, 4, 3);
+        check("CAN Pmod: in use while both are live", b2i(top_use_pmod), 1);
+        -- unplugged (the pin reads recessive): after the hold time the next good frame on
+        -- the tap hands over
+        pmod_on <= '0';
+        wait for 100 us;
+        good("unplugged, within the hold time", 16#12F#, false, true, true, false, 4, 3);
+        check("CAN Pmod: still in use within the hold time", b2i(top_use_pmod), 1);
+        wait for 600 us;
+        t0 := n_trig0;
+        good("unplugged, first on the tap", 16#130#, false, true, true, false, 4, 3);   -- spent on the change
+        check("tap in use again", b2i(top_use_pmod), 0);
+        check("CAN Pmod: its LED is off", b2i(pm_led), 0);
+        good("unplugged, second on the tap", 16#131#, false, true, true, false, 4, 3);
+        check("top: decodes on the tap again", n_trig0 - t0, 1);
+        check("mode is CAN on the tap", b2i(top_mode_can), 1);
+        -- and it comes back at once
+        pmod_on <= '1';
+        wait for 50 us;
+        good("plugged in again", 16#132#, false, true, true, false, 4, 3);
+        check("CAN Pmod: in use again", b2i(top_use_pmod), 1);
+        check("CAN Pmod: the monitor never drove its TXD", n_ptx, 0);
+        check("CAN Pmod: TXD rests recessive", b2i(pm_txd), 1);
+
+        -- ---- can_src alone: the way back to a 10BASE-T1S bus ------------------------
+        check("can_src: starts on the tap", b2i(s_use), 0);
+        pulse(s_t1s); pulse(s_main);
+        check("can_src: only a good frame on the Pmod selects it", b2i(s_use), 0);
+        pulse(s_watch);
+        check("can_src: Pmod selected", b2i(s_use), 1);
+        pulse(s_t1s); pulse(s_watch);
+        check("can_src: tap traffic within the hold time changes nothing", b2i(s_use), 1);
+        wait for 800 ns;
+        pulse(s_main);                                  -- a Pmod frame starts the hold time again
+        wait for 800 ns;
+        pulse(s_t1s);
+        check("can_src: still the Pmod", b2i(s_use), 1);
+        wait for 1200 ns;
+        check("can_src: a quiet Pmod stays selected", b2i(s_use), 1);
+        pulse(s_t1s);
+        check("can_src: T1S traffic after the hold time: tap", b2i(s_use), 0);
 
         wait for 100 ns;
         report "decoder totals: " & integer'image(n_sof) & " frame starts, " & integer'image(n_ok) & " good, " &

@@ -64,6 +64,13 @@ set_property -dict { PACKAGE_PIN K2  IOSTANDARD LVCMOS33 } [get_ports ja8_de]
 set_property -dict { PACKAGE_PIN H2  IOSTANDARD LVCMOS33 } [get_ports ja9_txd]
 set_property -dict { PACKAGE_PIN G3  IOSTANDARD LVCMOS33 } [get_ports ja10_rxn]
 
+# Pmod JC, pins 3, 4, 9, 10: the CAN Pmod (pmod/can_pmod). These four lines are pmod/can_pmod/can_pmod_jc.xdc,
+# which that board's netlist generates. The pull-up keeps the receive pin recessive with nothing plugged in.
+set_property -dict { PACKAGE_PIN N17  IOSTANDARD LVCMOS33 } [get_ports jc3_stb]   ; # JC3   STB  FPGA out low = normal mode (the board pulls it low), high = standby
+set_property -dict { PACKAGE_PIN P18  IOSTANDARD LVCMOS33 } [get_ports jc4_txd]   ; # JC4   TXD  FPGA out low drives the bus dominant; needs the JP2 shunt
+set_property -dict { PACKAGE_PIN P17  IOSTANDARD LVCMOS33 } [get_ports jc9_led]   ; # JC9   LED  FPGA out high lights D1
+set_property -dict { PACKAGE_PIN R18  IOSTANDARD LVCMOS33 PULLUP true } [get_ports jc10_rxd]   ; # JC10  RXD  FPGA in  bus level from the transceiver: low = dominant
+
 # Pmod JB: Digilent Pmod OLEDrgb (SPI, 6.25 MHz)
 set_property -dict { PACKAGE_PIN A14 IOSTANDARD LVCMOS33 } [get_ports jb1_cs]
 set_property -dict { PACKAGE_PIN A16 IOSTANDARD LVCMOS33 } [get_ports jb2_mosi]
