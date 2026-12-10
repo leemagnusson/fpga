@@ -5,7 +5,7 @@
 #   sudo sw/driver-install.sh --remove   back to the kernel's own driver
 #
 # The copy is the mainline driver of Linux 7.0 with the changes described in
-# ../README.md. If a later kernel changes the interfaces it uses, the DKMS build
+# ../README.md; it builds on kernels back to 6.8. If a later kernel changes the interfaces it uses, the DKMS build
 # for that kernel fails and the kernel's own driver is used again: check with
 #   dkms status ctucanfd-fpga2;  modinfo -F version ctucanfd
 # (hwts-load.sh still loads freshly built modules by hand, for trying a change.)

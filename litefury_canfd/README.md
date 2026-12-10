@@ -243,6 +243,7 @@ layout). Ubuntu and most distributions ship the driver as a module:
 lspci -d 1760:ff00 -v           # should list the card with "Kernel driver in use: ctucanfd_pci"
 sudo modprobe ctucanfd_pci      # if it did not autoload
 dmesg | grep -i ctucan          # "ctucan_id 0x00000001", "MSI enabled", can0 registered
+sudo sw/driver-install.sh       # this repo's copy of the driver: right core clock (below), timestamps
 sudo sw/can-up.sh can0          # 1 Mbit/s nominal, 8 Mbit/s data, FD on
 candump can0 &
 cansend can0 123##1.DEADBEEF
@@ -251,21 +252,25 @@ cansend can0 123##1.DEADBEEF
 On a host that configures CAN interfaces with systemd-networkd,
 `sudo sw/host-setup.sh` installs `sw/host/05-ctucanfd.network`, which gives
 every interface of these cards the same timing as `sw/can-up.sh` and brings
-it up; a generic `Type=can` file with `BitRate=` would run them 20 % slow
-(below).
+it up.
 
-`sw/can-up.sh` sets the bit timing explicitly in quanta rather than with
-`bitrate`/`dbitrate` (`ip` then reports 1.25 Mbit/s, the driver's view at its
-assumed 100 MHz; the wire rate is 1 Mbit/s). The driver assumes a 100 MHz core clock (hard-coded
-in `ctucanfd_pci`), while the core here runs at 80 MHz so that 8 Mbit/s is
-reachable at all (100 MHz / 8 MHz = 12.5 quanta is not possible). With
-explicit quanta the real rates are exact: 80 tq at 12.5 ns = 1 Mbit/s and
-10 tq = 8 Mbit/s, sampled at 75 % and 70 % with the widest jump width each
-allows. The early data sample point is deliberate: a node whose clock does
+**Core clock.** The core here runs at 80 MHz so that 8 Mbit/s is reachable at
+all (100 MHz / 8 MHz = 12.5 quanta is not possible). The kernel's
+`ctucanfd_pci` assumes 100 MHz for every card, so with it `bitrate 1000000`
+comes out as 0.8 Mbit/s on the wire. The driver copy in `sw/driver` reads the
+rate from the card instead (the timestamp block's rate register, since
+7.1.4), and `ip -details link show` then prints `clock 80000000` and the true
+rates. Before 7.1.4 the timing had to be given in quanta with `tq 10`, which
+the driver took for the real 12.5 ns, and `ip` reported 1.25 / 10 Mbit/s for
+a bus at 1 / 8.
+
+`sw/can-up.sh` and the network file ask for 1 Mbit/s sampled at 75 % and
+8 Mbit/s sampled at 70 %, with the widest jump width each allows (80 quanta
+and 10 quanta of 12.5 ns). Both refuse to work with an older driver. The
+early data sample point is deliberate: a node whose clock does
 not divide to 8 Mbit/s runs slightly off (an STM32G4 at 170 MHz sends
 8.095 Mbit/s), and with the earlier 80 % / 2 tq setting this card
-acknowledged nothing such a node sent. If you want a different rate,
-compute it for 80 MHz and pass `tq 10` with the segment counts.
+acknowledged nothing such a node sent.
 
 ### Hardware timestamps
 
@@ -308,6 +313,12 @@ sudo ./hwts_test.py can0 10   # TX (error queue) and RX stamps for sent frames
 `ctucanfd-fpga2`), so it replaces the kernel's own modules, is loaded at
 boot and is rebuilt for each new kernel; `--remove` undoes that.
 `hwts-load.sh` is for trying freshly built modules by hand.
+
+The copy is written against Linux 7.0 and builds on kernels back to 6.8:
+`ctucanfd_compat.h` gives an older kernel the 7.0 names it lacks, and before
+6.19 the timestamping requests arrive through `ndo_eth_ioctl`. That is for
+hosts that cannot run a newer kernel, such as a Jetson Orin (Jetson Linux
+R39, 6.8).
 
 With hardware timestamps the copy also delivers frames in bus order. Mainline
 passes the echo of a transmitted frame up when the transmit interrupt is

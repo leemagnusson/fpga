@@ -11,6 +11,12 @@
 # and applies both to cards that are already plugged in.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
+# The network file gives bit rates, which are only right with a driver that knows the cards' 80 MHz
+# core clock (sw/driver 7.1.4 and later). Older ones would run the bus 20 % slow.
+drv=$(modinfo -F version ctucanfd 2>/dev/null || true)
+case $drv in
+    ''|7.0*|7.1.[0-3]) echo "host-setup.sh: install the driver first (sudo sw/driver-install.sh); found ctucanfd '${drv:-kernel version}'" >&2; exit 1 ;;
+esac
 install -m 644 "$here/host/05-ctucanfd.network" /etc/systemd/network/
 install -m 644 "$here/host/70-ctucanfd-flash.rules" /etc/udev/rules.d/
 install -m 755 "$here/host/ctucanfd-relink" /usr/local/sbin/
