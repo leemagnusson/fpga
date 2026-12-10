@@ -1,0 +1,3 @@
+Fit by hand (manual insertion), after soldering:
+  SH1 (2.54Short Circuit Cap Opening, C5305): push onto the pins of JP1 (TERM), across all of its pins.
+  SH2 (2.54Short Circuit Cap Opening, C5305): push onto the pins of JP2 (TX), across all of its pins.

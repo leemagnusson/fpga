@@ -2,3 +2,9 @@ __pycache__/
 *.kicad_prl
 *-backups/
 fp-info-cache
+jlc_fp/
+can_pmod/out/top.pdf
+can_pmod/out/bottom.pdf
+can_pmod/out/courtyard.pdf
+can_pmod/out/*_crop.png
+can_pmod/out/sch_p2.png

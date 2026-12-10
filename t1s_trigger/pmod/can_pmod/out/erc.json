@@ -1,0 +1,24 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-10T09:44:26-0800",
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "9.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/34211e05-f138-5137-a3b7-5a620310ef8b",
+            "violations": []
+        },
+        {
+            "path": "/CAN FD transceiver Pmod/",
+            "uuid_path": "/34211e05-f138-5137-a3b7-5a620310ef8b/eadf9e21-5bb3-5a2f-a85a-75c569565aea",
+            "violations": []
+        }
+    ],
+    "source": "can_pmod.kicad_sch"
+}

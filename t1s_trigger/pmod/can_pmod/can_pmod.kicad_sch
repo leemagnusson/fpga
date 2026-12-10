@@ -1,0 +1,61 @@
+(kicad_sch
+	(version 20250114)
+	(generator "eeschema")
+	(generator_version "9.0")
+	(uuid "34211e05-f138-5137-a3b7-5a620310ef8b")
+	(paper "A4")
+	(title_block
+		(title "can_pmod: CAN FD transceiver on a 2 x 4 Pmod plug (Basys 3 JC)")
+		(rev "A")
+		(company "t1s_trigger")
+	)
+	(lib_symbols)
+	(sheet
+		(at 25 30)
+		(size 50 18)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.15)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0.0)
+		)
+		(uuid "eadf9e21-5bb3-5a2f-a85a-75c569565aea")
+		(property "Sheetname" "CAN FD transceiver Pmod"
+			(at 25 29.3 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "can.kicad_sch"
+			(at 25 51.5 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(instances
+			(project "can_pmod"
+				(path "/34211e05-f138-5137-a3b7-5a620310ef8b"
+					(page "2")
+				)
+			)
+		)
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+	(embedded_fonts no)
+)

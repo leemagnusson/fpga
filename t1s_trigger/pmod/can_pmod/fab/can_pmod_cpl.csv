@@ -1,0 +1,15 @@
+Designator,Val,Package,Mid X,Mid Y,Rotation,Layer
+C1,100n,C_0603_1608Metric,59.7400mm,-61.1700mm,0,Top
+C2,4u7,C_0603_1608Metric,59.7400mm,-59.6000mm,0,Top
+D1,green,LED_0603_1608Metric,52.5005mm,-52.8999mm,0,Top
+J1,"Pmod 3-6, 9-12",PinHeader_2x04_P2.54mm_Horizontal,62.7750mm,-55.7300mm,0,Top
+J2,CAN,"TerminalBlock_Phoenix_PT-1,5-2-3.5-H_1x02_P3.50mm_Horizontal",57.2500mm,-80.6000mm,0,Top
+J3,CAN,PinHeader_1x03_P2.54mm_Vertical,58.3300mm,-71.4000mm,180,Top
+JP1,TERM,PinHeader_1x02_P2.54mm_Vertical,59.6000mm,-75.0500mm,180,Top
+JP2,TX,PinHeader_1x02_P2.54mm_Vertical,64.2000mm,-61.9700mm,270,Top
+R1,2k2,R_0603_1608Metric,66.5850mm,-70.7250mm,270,Top
+R2,120,R_0805_2012Metric,54.6995mm,-75.0500mm,180,Top
+R3,1k,R_0603_1608Metric,55.6000mm,-52.9000mm,180,Top
+SH1,shunt,on JP1,59.6000mm,-75.0500mm,180,Top
+SH2,shunt,on JP2,64.2000mm,-61.9700mm,270,Top
+U1,TCAN3414,SOIC-8_3.9x4.9mm_P1.27mm,59.6000mm,-65.7500mm,180,Top
