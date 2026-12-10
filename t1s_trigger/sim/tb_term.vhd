@@ -63,7 +63,7 @@ architecture sim of tb_term is
     signal last_n   : natural := 0;
 
     -- what the terminal printed
-    signal outbuf   : string(1 to 4000) := (others => ' ');
+    signal outbuf   : string(1 to 16000) := (others => ' ');
     signal out_n    : natural := 0;
 begin
     clk  <= not clk after 5 ns;
@@ -159,6 +159,8 @@ begin
         variable errors : natural := 0;
         variable mark   : natural := 0;         -- output before this has been looked at
         variable ok0    : natural;
+        variable mh     : std_logic_vector(407 downto 0);
+        variable nrec, ndom, nat : natural;
 
         procedure wr(node : character; adr : natural; d : std_logic_vector(31 downto 0)) is
         begin
@@ -452,6 +454,74 @@ begin
         expect("fade off", "bus view fade set");
         mark := out_n;
 
+        -- ---- CAN decoder settings -------------------------------------------------------------
+        typ("/r" & CR);
+        expect("settings: sample point", "it (50..85):                  65" & NL);
+        expect("settings: filter", "gree (1..3):                  2" & NL);
+        expect("settings: catch", "ns (0, 1):                    0" & NL);
+        expect("settings: hold", " 10 ns after an edge (0..7):  5" & NL);
+        expect("settings: window", "ate is the bit before (0..2): 0" & NL);
+        typ("/r 1 70" & CR);
+        expect("sample point set", "it (50..85):                  70" & NL);
+        typ("/r 1 90" & CR);
+        expect("sample point out of range", "number out of range");
+        typ("/r 6 1" & CR);
+        expect("no such setting", "number out of range");
+        typ("/r 2" & CR);
+        expect("setting without a value", "? /h for help");
+        typ("/r 2 3" & CR);
+        expect("filter set", "gree (1..3):                  3" & NL);
+        typ("/r 3 1" & CR);
+        expect("catch on", "ns (0, 1):                    1" & NL);
+        typ("/r 4 7" & CR);
+        expect("hold set", " 10 ns after an edge (0..7):  7" & NL);
+        typ("/r 4 8" & CR);
+        expect("hold out of range", "number out of range");
+        typ("/r 5 2" & CR);
+        expect("window set", "ate is the bit before (0..2): 2" & NL);
+        if << signal dut_top.rx_nsp : std_logic_vector(8 downto 0) >> /= std_logic_vector(to_unsigned(140, 9))
+           or << signal dut_top.rx_filt : std_logic_vector(1 downto 0) >> /= "11"
+           or << signal dut_top.rx_catch : std_logic >> /= '1'
+           or << signal dut_top.rx_hold : std_logic_vector(2 downto 0) >> /= "111"
+           or << signal dut_top.rx_win : std_logic_vector(1 downto 0) >> /= "10" then
+            report "the settings are not what was typed" severity error; errors := errors + 1;
+        end if;
+        typ("/r 1 65" & CR);
+        typ("/r 2 2" & CR);
+        typ("/r 3 0" & CR);
+        typ("/r 4 5" & CR);
+        typ("/r 5 0" & CR);
+        expect("settings back", "ate is the bit before (0..2): 0" & NL);
+        mark := out_n;
+
+        -- ---- the 1 ns recording: nothing yet, then armed ------------------------------------------
+        typ("/x" & CR);
+        expect("no recording yet", "nothing recorded");
+        typ("/x 2048" & CR);
+        expect("recording armed", "waiting for that frame");
+
+        -- ---- pulse meter: the frames so far had lone recessive data bits, 125 ns less RX_LATE long ----
+        typ("/m" & CR);
+        expect("meter heading", "ns    0   4   8");
+        expect("meter rows", NL & "dom 000 000");
+        wait for 200 us;
+        mh := << signal dut_top.m_hist : std_logic_vector(407 downto 0) >>;
+        nrec := 0; ndom := 0; nat := 0;
+        for i in 0 to 16 loop
+            nrec := nrec + to_integer(unsigned(mh(12 * i + 11 downto 12 * i)));
+            ndom := ndom + to_integer(unsigned(mh(12 * (17 + i) + 11 downto 12 * (17 + i))));
+        end loop;
+        for i in 5 to 7 loop                -- 20 to 31 ns
+            nat := nat + to_integer(unsigned(mh(12 * i + 11 downto 12 * i)));
+        end loop;
+        report "meter: " & integer'image(nrec) & " short recessive pulses, " & integer'image(nat) &
+               " of them 20 to 31 ns, " & integer'image(ndom) & " short dominant pulses";
+        -- (a dominant pulse or two come from this testbench's own bus: a node switched off mid-bit)
+        if nrec = 0 or nat /= nrec or ndom > 3 then
+            report "meter: expected recessive pulses of about 25 ns and next to nothing else" severity error; errors := errors + 1;
+        end if;
+        mark := out_n;
+
         -- ---- enumerate ------------------------------------------------------------------
         typ("/e" & CR);
         frame("enumerate", 16#7FF#, 0);
@@ -459,6 +529,14 @@ begin
         frame("enumerate answer", 16#783#, 0);
         expect("enumerate answer", "node 3" & NL);
         expect("prompt after enumerate", "can 3> ", 8 ms);
+
+        -- the enumerate answer was rate-switched, so the recording armed above has run. (Printing it
+        -- takes 5 ms of 1100 characters, too long for this test; it was checked on the board.)
+        if << signal dut_top.x_done : std_logic >> /= '1' then
+            report "the 1 ns recording did not run" severity error; errors := errors + 1;
+        else
+            report "recording done: ok";
+        end if;
 
         -- ---- acknowledge ----------------------------------------------------------------
         -- with node B gone nobody acknowledges node A; then the terminal does

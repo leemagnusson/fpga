@@ -24,7 +24,8 @@
 --     dominant bit late: 65 ns with one node, 100 ns with another (measured),
 --     which leaves 20 to 30 ns of a lone 125 ns recessive bit. Dominant edges
 --     are driven and on time. So the bit is recessive if the bus was seen
---     recessive at any time in it, and dominant otherwise
+--     recessive at any time in it, and dominant otherwise (where "in it" ends
+--     is a setting, cfg_win below)
 --   * a recessive BRS bit is shorter than a nominal bit: the transmitter
 --     switches rate at its own sample point. Its length is not known up
 --     front, so it is measured: the ESI bit after it is normally dominant and
@@ -55,6 +56,41 @@
 -- After any error, an overload flag, or reset, the decoder waits for 11
 -- recessive bit times (error delimiter + intermission) before it accepts a
 -- start of frame.
+--
+-- Five things can be changed while it runs (the terminal's /r):
+--
+--   cfg_nsp    the nominal sample point, in half clocks. Later is safer
+--              against slow edges, but it must stay ahead of the point where
+--              the sender of a frame switches rate (its own sample point)
+--   cfg_filt   how many samples in a row must agree before the level counts
+--              as changed, for finding edges: 1 (none), 2 or 3
+--   cfg_catch  data phase: a recessive pulse too short for the clock to
+--              sample (under 10 ns) counts as "seen recessive" too, and its
+--              end as an edge to synchronise on. An asynchronously set
+--              flip-flop holds it until the next clock.
+--              For a bus that lets go more than about 105 ns late, where
+--              less than 20 ns of a lone recessive bit are left; use it with
+--              cfg_win 2 (simulated up to 122 ns). Off to begin with: on a
+--              bus that rings it takes the ringing for bits
+--   cfg_hold   data phase: for this many clocks after a falling edge the bus
+--              cannot look recessive. A fast transmitter's edge reflects, and
+--              on one bus the line dipped back under the tap's 0.1 V for a
+--              few ns, 15 to 30 ns after every falling edge (measured,
+--              can_meter). "Recessive at any time in the bit" then turns the
+--              dominant bit into a recessive one. A real recessive level
+--              cannot come that soon: the dominant bit lasts 125 ns
+--   cfg_win    data phase: for how many clocks after the end of a bit a
+--              recessive level still counts for that bit, 0 to 2. The clock
+--              in which the bit time runs out shows the bus up to 5 ns after
+--              the bit, and the next one up to 15 ns after it. With 2 both
+--              count, which catches the last few ns of a lone recessive bit
+--              on a bus that lets go very late. But a fast transmitter lets
+--              go at once: one was measured (tap_snap) with 6 ns of recessive
+--              4 ns after the end of every dominant bit, then 17 ns of
+--              dominant again (ringing) before the bus stayed recessive. With
+--              1 or 2 those 6 ns turn the dominant bit into a recessive one.
+--              0 counts neither clock, and is what the settings start with:
+--              it reads that bus and still one that lets go 105 ns late
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -107,12 +143,18 @@ entity canfd_rx is
         fld_stb      : out std_logic := '0';                                   -- ... valid for one clock
         -- for a node that takes part (canfd_tx, the terminal)
         idle         : out std_logic;                                          -- level: waiting for a start of frame
-        ack_dom      : out std_logic := '0'                                    -- level: the ACK slot of a frame with a good CRC
+        ack_dom      : out std_logic := '0';                                   -- level: the ACK slot of a frame with a good CRC
+        -- settings, see above (they may change at any time; a frame then under way may be lost)
+        cfg_nsp      : in  unsigned(8 downto 0) := to_unsigned(NSP, 9);
+        cfg_filt     : in  unsigned(1 downto 0) := "10";
+        cfg_catch    : in  std_logic := '0';
+        cfg_hold     : in  unsigned(2 downto 0) := "101";
+        cfg_win      : in  unsigned(1 downto 0) := "00"
     );
 end entity canfd_rx;
 
 architecture rtl of canfd_rx is
-    constant SYNC_PH : natural := 2;     -- the edge is seen one clock after it happened
+    constant SYNC_PH : natural := 2;     -- the edge is seen one clock after it happened (two with a filter of 3)
 
     type t_st is (ST_INTEG, ST_IDLE, ST_SOF, ST_ID, ST_RTR, ST_IDE, ST_IDX, ST_RTRX, ST_FDF, ST_R0,
                   ST_RES, ST_BRS, ST_ESI, ST_DLC, ST_DATA, ST_CRC, ST_SCNT, ST_FCRC,
@@ -121,10 +163,18 @@ architecture rtl of canfd_rx is
 
     -- input: two-stage synchroniser, then a two-sample agreement filter (drops glitches under 20 ns)
     signal s0, s1, f, f_d : std_logic := '1';
+    signal s1_d     : std_logic := '1';
     signal s2       : std_logic := '1';       -- the unfiltered level, in step with f
+    -- the same for short pulses: c0 is set by a recessive level at once, whatever the clock does, and
+    -- taken back at the first clock edge that finds the bus dominant. c3 is in step with s2: "recessive
+    -- at some time in the 10 ns up to that sample"
+    signal c0, c1, c2, c3 : std_logic := '1';
+    signal c3_d     : std_logic := '1';
+    signal hold     : unsigned(2 downto 0) := (others => '0');   -- clocks left in which recessive does not count
     -- data phase: the bit is recessive if the bus was seen recessive at any time in it
     signal rec      : std_logic := '0';       -- seen recessive in this bit
     signal pend     : std_logic := '0';       -- the bit time is over, decide in this clock
+    signal rec_c    : std_logic := '0';       -- seen recessive in the clock the bit time ran out, for the next bit
 
     -- bit timing
     signal ph       : unsigned(8 downto 0) := (others => '0');
@@ -195,6 +245,15 @@ begin
     assert NSP + 4 <= NBT and BRS_INIT > NSP + 4 and BRS_INIT <= NBT
         report "canfd_rx: the sample point must leave at least two clocks to the end of the bit" severity failure;
 
+    process (clk, rxd)
+    begin
+        if rxd = '1' then
+            c0 <= '1';
+        elsif rising_edge(clk) then
+            c0 <= '0';
+        end if;
+    end process;
+
     busy       <= '0' when state = ST_INTEG or state = ST_IDLE else '1';
     idle       <= '1' when state = ST_IDLE else '0';
     data_phase <= fast;
@@ -228,6 +287,8 @@ begin
         variable err      : boolean;
         variable early    : boolean;                       -- a falling edge ends a bit that is not decided yet
         variable wrapped  : boolean;
+        variable lvl      : std_logic;                     -- data phase: recessive seen in this clock
+        variable late     : natural range 0 to 2;          -- half clocks by which this edge is seen later still
 
         procedure fail is
         begin
@@ -241,30 +302,51 @@ begin
             rx_byte_stb <= '0';
             fld_stb <= '0';
 
-            s0 <= rxd; s1 <= s0;
-            if s1 = s0 then f <= s1; end if;
+            s0 <= rxd; s1 <= s0; s1_d <= s1;
+            case cfg_filt is
+                when "01"   => f <= s1;
+                when "11"   => if s1 = s0 and s1 = s1_d then f <= s1; end if;
+                when others => if s1 = s0 then f <= s1; end if;
+            end case;
             s2   <= s1;
+            c1 <= c0; c2 <= c1; c3 <= c2; c3_d <= c3;
             f_d  <= f;
-            fall := f_d and not f;
+            if fast = '1' and cfg_catch = '1' then
+                -- data phase with short pulses caught: they have to count as edges too, or a run of
+                -- lone recessive bits (a frame of zeros: five dominant, one stuff bit) leaves nothing to
+                -- synchronise on. c3 goes low a clock after the level does
+                fall := c3_d and not c3;
+                late := 2;
+            else
+                fall := f_d and not f;
+                if cfg_filt = "11" then late := 2; else late := 0; end if;
+            end if;
+            lvl  := s2 or (c3 and cfg_catch);
+            if fast = '1' and hold /= 0 then
+                fall := '0';
+                lvl  := '0';
+            end if;
+            if hold /= 0 then hold <= hold - 1; end if;
 
             -- ---- bit timing ----------------------------------------------------
             if fast = '1' then bt := DBT; else bt := NBT; end if;
-            sp := NSP;
+            sp := to_integer(cfg_nsp);
             if brs_wait = '1' then bt := to_integer(brs_len); end if;
             p := to_integer(ph) + 2;
             early   := false;
             wrapped := false;
             if fall = '1' and (state = ST_IDLE or state = ST_INTEG or last_smp = '1' or fast = '1') then
-                early := fast = '1' and (pend = '1' or to_integer(ph) >= DBT / 2);
+                early := fast = '1' and (pend = '1' or to_integer(ph) >= DBT / 2 + late);
                 -- the edge that ends a recessive BRS bit: note how long the bit was. ph is the
                 -- time from the start of the bit to the edge (which is seen one clock late)
                 if brs_meas = '1' then
                     if brs_wait = '1' then len := to_integer(ph); else len := to_integer(brs_len) + to_integer(ph); end if;
-                    if len > NSP + 4 and len <= NBT then
-                        brs_len <= to_unsigned(len, brs_len'length);
+                    if len > sp + 4 + late and len <= NBT + late then
+                        brs_len <= to_unsigned(len - late, brs_len'length);
                     end if;
                 end if;
-                p := SYNC_PH;
+                p := SYNC_PH + late;
+                hold <= cfg_hold;
                 sampled <= '0';
                 if brs_wait = '1' then fast <= '1'; end if;
                 brs_wait <= '0';
@@ -288,22 +370,35 @@ begin
                 -- Data phase. The tap sees the bus let go of a dominant bit so late that a lone
                 -- recessive bit can be down to its last 20 ns, too little for a sample point.
                 -- Dominant edges are on time, so a recessive level anywhere in the bit means a
-                -- recessive bit. The bit is decided one clock after its end (a late release
-                -- never comes that soon after a boundary), or by the edge that starts the next.
+                -- recessive bit. The bit is decided one clock after its time ran out, or by the
+                -- edge that starts the next. Whether those last two clocks still count for it is
+                -- cfg_win: a slow bus has the end of a lone recessive bit there, a fast one the
+                -- start of the next bit.
                 if fall = '1' then
                     if early then
                         smp_r <= '1'; b_r <= '1'; last_smp <= '1';
                     end if;
-                    rec <= '0'; pend <= '0';
+                    rec <= '0'; pend <= '0'; rec_c <= '0';
                 elsif pend = '1' then
-                    smp_r <= '1'; b_r <= rec or s2; last_smp <= rec or s2;
-                    rec <= '0'; pend <= '0';
+                    -- what this clock shows belongs to the bit that ended (cfg_win 2) or to the next
+                    if cfg_win = 2 then
+                        smp_r <= '1'; b_r <= rec or lvl; last_smp <= rec or lvl;
+                        rec <= '0';
+                    else
+                        smp_r <= '1'; b_r <= rec; last_smp <= rec;
+                        rec <= rec_c or lvl;
+                    end if;
+                    pend <= '0'; rec_c <= '0';
                 else
-                    rec <= rec or s2;
+                    if wrapped and cfg_win = 0 then
+                        rec_c <= lvl;
+                    else
+                        rec <= rec or lvl;
+                    end if;
                     if wrapped then pend <= '1'; end if;
                 end if;
             else
-                rec <= '0'; pend <= '0';
+                rec <= '0'; pend <= '0'; rec_c <= '0';
                 if sampled = '0' and p >= sp and fall = '0' then
                     smp_r    <= '1';
                     b_r      <= f;
