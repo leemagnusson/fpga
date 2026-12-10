@@ -260,6 +260,7 @@ port, so `picocom -b 115200 /dev/ttyUSB1` works as well as the keyboard.
 | `/t 0.1` | mode torque, `torque_desired` 0.1 Nm |
 | `/g` | graph: scrolling plots of joint position, current, velocity and torque over the upper part of the screen; again to stop |
 | `/g 20` | the same at 20 samples a second (1, 2, 5, 10 ... 1000; it starts at 100) |
+| `/f` | the graph in frequency: each strip's spectrum on log-log axes; again for time |
 | `/a` | acknowledge other nodes' frames, on / off (off at power-up) |
 | `/k` | keyboard layout: Dvorak (the default) or QWERTY. The serial port is not affected |
 | `/b` | bus counts in hex: frame starts, good frames, errors, frames without acknowledge, acknowledges given, why the last send failed; then the last eight keyboard scan codes and the last eight keys taken |
@@ -284,6 +285,20 @@ effect watched. The samples are the node's `MotorStatus` frames: the terminal
 asks for one every sample period, unless another node is already asking at
 least that often, in which case it only listens (two requests with the same
 identifier at once would collide).
+
+**Spectrum** (`rtl/plot_fft.vhd`). `/f` turns each strip into the spectrum of
+its last 1024 samples: mean removed, Hann window, a 1024-point FFT, magnitude
+in dB. Both axes are logarithmic: frequency from (sample rate / 1024) at the
+left to half the sample rate at the right, with dotted lines at decades, and
+96 dB from the strongest bin at the top to the bottom of the strip. The level
+is relative to that peak, not absolute. There are two curves: the latest
+spectrum in the strip's colour and a running average in white (of the dB
+values, an eighth of the way to each new spectrum; on noise that reads about
+2.5 dB under an average of power). The text over a strip gives the
+frequency of the peak, the two ends of the axis and what the first dotted
+line is. It needs 1024 samples before it shows anything, and the frequencies
+are right only if the node really sends a status at the rate set with `/g N`
+(with another node asking more slowly than that, they are not).
 
 **Serial port.** Lines end in CR LF. The cursor keys arrive as the usual
 escape sequences (`ESC [ A` and so on); an ESC on its own is the Esc key after
@@ -558,7 +573,8 @@ enumerate answers, the acknowledge it gives with `/a`, and the message when
 nobody answers, line editing and history, and the graph's requests.
 `sim/tb_vterm.vhd` draws one frame of the text screen into
 `sim/term_frame.ppm` and, with `-gPLOT=true`, one of the graph with made-up
-samples into `sim/plot_frame.ppm`. `sim/tb_ps2.vhd` sends scan codes to the
+samples into `sim/plot_frame.ppm`; with `-gSPEC=true` the samples are tones and the
+spectrum's peaks are checked (`sim/spec_frame.ppm`). `sim/tb_ps2.vhd` sends scan codes to the
 keyboard receiver in both layouts.
 
 ### Waveforms

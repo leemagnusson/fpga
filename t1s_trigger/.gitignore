@@ -6,4 +6,5 @@ sim/*.vcd
 sim/*.svg
 sim/term_frame.ppm
 sim/plot_frame.ppm
+sim/spec_frame.ppm
 tight_setup_hold_pins.txt

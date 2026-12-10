@@ -31,7 +31,7 @@ dump() {    # $1 = testbench name
 }
 rtl="rtl/t1s_pkg.vhd rtl/oversample_in.vhd rtl/edge_time.vhd rtl/sqi_calc.vhd rtl/clk_gen.vhd rtl/t1s_sqi.vhd rtl/dme_rx.vhd rtl/t1s_pcs_rx.vhd rtl/plca_track.vhd rtl/pulse_stretch.vhd \
      rtl/seg7.vhd rtl/t1s_monitor.vhd rtl/proto_detect.vhd rtl/canfd_rx.vhd rtl/oled_font_pkg.vhd rtl/bcd_rate.vhd rtl/trig_screen.vhd \
-     rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/vga_pkg.vhd rtl/vga_clk.vhd rtl/vga_scope.vhd rtl/vga_status.vhd rtl/vga_rally.vhd rtl/canfd_tx.vhd rtl/ps2_kbd.vhd rtl/uart.vhd rtl/ansi_keys.vhd rtl/term_font_pkg.vhd rtl/term.vhd rtl/vga_term.vhd rtl/vga_plot.vhd rtl/top.vhd"
+     rtl/oled_ssd1331.vhd rtl/oled_status.vhd rtl/vga_pkg.vhd rtl/vga_clk.vhd rtl/vga_scope.vhd rtl/vga_status.vhd rtl/vga_rally.vhd rtl/canfd_tx.vhd rtl/ps2_kbd.vhd rtl/uart.vhd rtl/ansi_keys.vhd rtl/term_font_pkg.vhd rtl/term.vhd rtl/vga_term.vhd rtl/plot_fft.vhd rtl/vga_plot.vhd rtl/top.vhd"
 ghdl -a --std=08 --workdir="$work" --work=unisim ../ci/unisim_stub.vhd   # vendor primitive stand-ins
 # shellcheck disable=SC2086
 ghdl -a --std=08 --workdir="$work" -P"$work" $rtl sim/tb_top.vhd sim/tb_oled.vhd sim/tb_sqi.vhd sim/tb_seg7.vhd sim/tb_vga.vhd sim/tb_rally.vhd sim/tb_vterm.vhd sim/tb_ps2.vhd
@@ -42,6 +42,7 @@ ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vga --assert-level=failu
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_rally --assert-level=failure -gPPM_FILE=sim/rally_frame.ppm
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vterm --assert-level=failure -gPPM_FILE=sim/term_frame.ppm
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vterm --assert-level=failure -gPLOT=true -gPPM_FILE=sim/plot_frame.ppm
+ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_vterm --assert-level=failure -gSPEC=true -gPPM_FILE=sim/spec_frame.ppm
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_ps2 --assert-level=failure
 ghdl --elab-run --std=08 --workdir="$work" -P"$work" tb_sqi --ieee-asserts=disable-at-0 --assert-level=failure \
      $(dump tb_sqi) "${args[@]}"
